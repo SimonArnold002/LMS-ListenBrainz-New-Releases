@@ -4959,11 +4959,12 @@ sub _parseReleaseDetails {
 # extensionless path was the only one that fell through to the default.
 #
 # TWO THINGS MUST AGREE WITH THIS SUFFIX and will break silently without it:
-#   * Plugin.pm's CAA image-proxy handler rewrites `/front-<n>` to pick a source
-#     size per requested spec. Its regex is anchored at end-of-string, so it must
-#     tolerate the extension or the ladder simply stops firing — verified live:
-#     with `.jpg` against the unpatched handler, `_600x600_f` came back served
-#     from the 250px source instead of front-1200.
+#   * The CAA image-proxy handler (CoverFetch::sourceUrl since 1.0.34; Plugin.pm's
+#     size ladder before it) rewrites `/front-<n>` to the size it downloads,
+#     front-500. Its regex is anchored at end-of-string, so it must tolerate the
+#     extension or the rewrite simply stops firing — verified live on the old
+#     ladder: with `.jpg` against the unpatched handler, `_600x600_f` came back
+#     served from the 250px source instead of front-1200.
 #   * `Browse::_warmCovers` warms the EXACT path the client will ask for. Its
 #     builder splices the spec before whatever extension it finds, so it follows
 #     this automatically — but every marker written under the old `.png` paths

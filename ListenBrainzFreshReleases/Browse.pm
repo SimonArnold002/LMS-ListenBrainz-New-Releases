@@ -1066,7 +1066,7 @@ sub homeForYou {
     # shelves on every home-page load — verified 0.9.26, two loads produced two full
     # re-fetches — so this is the LBF surface most often on screen, and it was the one
     # place the brake never engaged: the cover pump stayed at the IDLE width (8
-    # releases, 24 local requests) while somebody sat on the home page, each cold one
+    # releases; 24 local requests then, 8 since 1.0.34) while somebody sat on the home page, each cold one
     # able to freeze the loop ~0.5s. The shelves take no focus warm of their own, and
     # deliberately: a focus warm queues the WHOLE feed, which is what Step 2 of the
     # rework exists to bound.
@@ -4010,35 +4010,36 @@ sub warmFeeds {
 }
 
 # ---------------------------------------------------------------------------
-# COVER PRE-WARM — why this exists, and why it warms three SIZES of one picture.
+# COVER PRE-WARM — why this exists, and which SIZE of the picture it warms.
 #
 # A row's cover is not cached as "that picture". LMS's image proxy keys its cache
 # on the WHOLE request path — the escaped source URL, the size spec the skin
 # spliced in, AND the extension (`Slim::Web::ImageProxy::getImage`, `cachekey =>
-# $path`). Material picks that spec from the DEVICE: `_150x150_f` for a list row,
-# doubled to `_300x300_f` on a hi-dpi screen, and `_300x300_f` / `_600x600_f` for
-# a grid tile. So a cover the desktop warmed is still COLD on the phone.
+# $path`). So the warm only helps if it fills the EXACT path a device will ask for.
 #
-# Measured on the live server, same cover, varying only the spec: 150 -> 1.80s,
-# 300 -> 1.92s, 400 -> 2.05s, 600 -> 2.12s, then a REPEAT of 150 -> 0.03s. The
-# cache works perfectly; it is simply per size. The cost is Cover Art Archive
-# itself, which 307s out to an archive.org node with no CDN behind it (0.11s +
-# 0.63s + ~0.85s per cover). That is the whole of "the covers take ages on my
-# other device".
-#
-# Nothing can merge those cache entries, so the fix is to fill them ahead of
-# time, on the daily warm, while nobody is looking. Steady state is cheap: the
-# proxy holds an entry for 30 days and we record what we have warmed, so a second
-# pass over the same feed only pays for releases that are actually new.
+# The cost of a cold cover is Cover Art Archive itself, which 307s out to an
+# archive.org node with no CDN behind it (~2s a cover, measured live). Filling the
+# proxy's cache ahead of time, on the daily warm while nobody is looking, is what
+# makes a view open with its covers. Steady state is cheap: the proxy holds an
+# entry for 30 days, so a second pass only pays for releases that are new.
 # ---------------------------------------------------------------------------
 
-# The specs Material actually asks for, read out of the live material.min.js:
-# LMS_LIST_IMAGE_SZ = IS_HIGH_DPI ? 300 : 150 (list rows) and
-# LMS_IMAGE_SZ      = IS_HIGH_DPI ? 600 : 300 (grid tiles), each rendered as
-# "_<n>x<n>_f". The now-playing pair (1024/2048) is deliberately NOT warmed — no
-# LBF row is ever the now-playing artwork, and those two are the most expensive
-# entries in the whole table.
-use constant COVER_SPECS => [qw(_150x150_f _300x300_f _600x600_f)];
+# The ONE size warmed: '' is the UNSIZED request, `…/image.jpg` (1.0.34). That is
+# what Material asks a plugin row for since 6.4.12 — its `mapIcon` puts the raw
+# `icon` back over the sized image, so every LBF row is fetched unsized (6.4.11
+# fixed that and 6.4.12 reverted it; upstream master still has the revert, checked
+# 2026-10-09). The proxy stores it as CoverFetch downloaded it, front-500.
+#
+# WHY NOT THE OLD THREE SIZES TOO (`_150x150_f _300x300_f _600x600_f`, Material's
+# LMS_LIST_IMAGE_SZ / LMS_IMAGE_SZ). Measured live 2026-10-14, nothing asks for
+# them now: Material 6.4.12/6.4.13 asks unsized; the Default skin asks
+# `image_50x50_o` and `image_100x100_o` (its thumbSize, no extension — keys these
+# could never equal); the Classic skin draws no row covers at all (Ledger §A2
+# `WEB-SKIN DIVIDERS ARE TEXTAREA`). They cost ~135 KB of disk a release and
+# served only Material 6.4.11. Simon, 2026-10-14: warm the full-size cover only.
+# Any other size a client asks is cut by the proxy on first sight — a TLS 1.2
+# download, so a short wait for that cover, not a server freeze.
+use constant COVER_SPECS => [''];
 
 # Covers warmed per feed per pass.
 #
@@ -4052,7 +4053,8 @@ use constant COVER_SPECS => [qw(_150x150_f _300x300_f _600x600_f)];
 # Raised now because the pass is no longer serial (see the concurrency pair): the
 # arithmetic that justified a small cap has changed by ~4x. Measured against the
 # live server, cold covers through the proxy: 0.40/s serial, 1.62/s at
-# concurrency 8. A whole 2,157-release feed is 3 x 2,157 = 6,471 requests, which
+# concurrency 8. A whole 2,157-release feed was then 3 x 2,157 = 6,471 requests (three
+# sizes; one since 1.0.34, so 2,157), which
 # went from ~4.5 hours to ~1.1 hours of background work — and the proxy holds each
 # rendition for 30 days (the warm asks it, _coverProxyWarm), so this is a first-run
 # cost, not a nightly one.
@@ -4076,10 +4078,11 @@ use constant COVER_WARM_MAX => 2000;
 
 # RELEASES in flight at once — NOT requests. Read the unit carefully.
 #
-# Since the ladder collapsed to one source URL per release, a release's three
-# specs are three LOCAL requests that share ONE upstream fetch (see the handler
-# in Plugin.pm). So these bounds govern 3x this many connections to our own LMS
-# server, and exactly this many downloads from Cover Art Archive.
+# Since 1.0.34 a release is ONE local request (COVER_SPECS holds one size) and one
+# download from Cover Art Archive, made by CoverFetch, which also joins a device
+# asking for the same cover into that download. So these bounds govern this many
+# connections to our own LMS server and this many downloads. (From 0.9.196 to
+# 1.0.33 a release was three local requests sharing one download.)
 #
 # THE OLD VALUE WAS EFFECTIVELY 1, and the comment defending it said a parallel
 # burst was "neither faster for us nor kind to them". The first half is measured
@@ -4090,9 +4093,10 @@ use constant COVER_WARM_MAX => 2000;
 # nearly all waiting, and waiting parallelises.
 #
 # WHY THE IDLE NUMBER DID NOT MOVE WHEN THE UNIT DID. Those measurements were
-# taken in REQUESTS and top out at 32. 8 releases is 24 local connections, which
-# is inside the measured range; 16 releases would be 48, which is not measured at
-# all. Raise it only alongside a re-measurement in units of RELEASES.
+# taken in REQUESTS and top out at 32. 8 releases is 8 local connections since
+# 1.0.34 (24 before), inside the measured range. They were measured through the
+# proxy's own fetch, under TLS 1.3; CoverFetch's TLS 1.2 download is not
+# re-measured at width. Raise it only alongside a re-measurement in RELEASES.
 #
 # AND WHY THERE ARE TWO NUMBERS. The single value was a compromise between two
 # incompatible jobs, and it was set to 8 rather than 16 for a reason that has
@@ -4103,8 +4107,8 @@ use constant COVER_WARM_MAX => 2000;
 #
 # One compromise number becomes two, and the READER WINS. Nobody is waiting on the
 # warm; somebody is always waiting on a browse.
-use constant COVER_CONCURRENCY_IDLE     => 8;    # releases: 24 local requests
-use constant COVER_CONCURRENCY_BROWSING => 2;    # releases: 6, while somebody is looking
+use constant COVER_CONCURRENCY_IDLE     => 8;    # releases = local requests = downloads
+use constant COVER_CONCURRENCY_BROWSING => 2;    # the same, while somebody is looking
 use constant COVER_BROWSE_QUIET         => 20;   # seconds of quiet before "idle" again
 
 # GROUPS a single pump may take off the queue, and it is the CONCURRENCY BOUND'S
@@ -4114,8 +4118,9 @@ use constant COVER_BROWSE_QUIET         => 20;   # seconds of quiet before "idle
 # in flight — but a group whose paths are ALREADY WARM never goes in flight: it
 # reads its markers, hands its slot straight back, and the launch loop's condition
 # is unchanged, so the loop shifts the next group, and the next, to the END OF THE
-# QUEUE, in one turn of the event loop. At COVER_WARM_MAX that is 2,000 x 3 = 6,000
-# synchronous store reads with no yield — the exact stall 0.9.196 moved OUT of the
+# QUEUE, in one turn of the event loop. At COVER_WARM_MAX that was 2,000 x 3 = 6,000
+# synchronous store reads with no yield (2,000 since 1.0.34's single size, still a
+# stall) — the exact stall 0.9.196 moved OUT of the
 # queue builder and, unnoticed, into the pump. Measured against the shipped code at
 # 900 reads for 300 all-warm releases, with the brake ON as well as off.
 #
@@ -4211,8 +4216,10 @@ my $coverResumeArmed  = 0;   # ditto for the budget continuation — see _coverA
 # THREE COUNTERS, NOT ONE, and the split is what makes the stage note falsifiable:
 # $coverFetched is requests actually ISSUED, $coverSkipped is paths the proxy's own
 # cache already held (no network), and $coverGroups is releases — i.e. upstream
-# downloads. The claim this stage exists to prove is "$coverFetched ~ 3 x
-# $coverGroups", and a single merged counter cannot show it. Two more since 1.0.18:
+# downloads. The claim this stage was built to prove was "$coverFetched ~ 3 x
+# $coverGroups" (three sizes sharing one download); since 1.0.34 a release is ONE
+# size, so the two are equal, and a single merged counter still could not show
+# which paths were already held. Two more since 1.0.18:
 # $coverHeld is paths not asked for because they failed inside COVER_MISS_TTL, and
 # $coverFailed is issued requests that did NOT leave a rendition in the proxy
 # (placeholder, timeout, error) — the number the old markers could not see.
@@ -4250,7 +4257,8 @@ sub _coverWeekOrder {
 # returns. Slim::Web::HTTP strips the leading slash and URL-DECODES the request path
 # (`$params->{path} = Slim::Utils::Misc::unescape($path)`) before getImage caches
 # under it (`cachekey => $path`): the key is `imageproxy/https://coverartarchive.org/…
-# /image_150x150_f.jpg`. Pinned live by coverstats 1.0.17 — every hit was under
+# /image.jpg` (unsized, the one size warmed since 1.0.34; a sized request reads
+# `…/image_150x150_f.jpg`). Pinned live by coverstats 1.0.17 — every hit was under
 # this form and none under either escaped one. LMS's own decoder, so it cannot drift.
 # A regex, no store: safe inside the allocation-only builder.
 sub _coverProxyKey {
@@ -4721,7 +4729,7 @@ sub _warmCovers {
 # ALLOCATION ONLY — IT READS NO STORE, and that is a hard requirement rather than
 # tidiness. This runs inside an async HTTP callback (a feed's onDone), and the
 # version that lived here until 0.9.196 did one `$cache->get` per PATH: up to
-# 2,000 releases x 3 specs = SIX THOUSAND synchronous SQLite reads in a single
+# 2,000 releases x 3 specs (as they were then) = SIX THOUSAND synchronous SQLite reads in a single
 # turn of the event loop, on the same loop that streams audio and serves the
 # image proxy. That is the same hazard class as the 16,000-statement ingest
 # (DB::ingestFeed) and the per-row SELECTs bench_walk caught in 0.9.165 — it was
@@ -4747,10 +4755,12 @@ sub _coverGroupsFor {
     # part-finished release-major pass left two thirds of the rows with no
     # list-row cover, and walking spec-first got every row its cheapest size
     # first. Collapsing the ladder removes the premise. A release's three specs
-    # now cost ONE download between them, so grouping them is strictly better:
-    # the same pass yields the same rows at ALL THREE sizes for a third of the
-    # upstream traffic, and a part-finished pass leaves whole rows finished
-    # rather than every row partly done.
+    # cost ONE download between them (0.9.196), so grouping them was strictly
+    # better: the same pass yielded the same rows at ALL THREE sizes for a third
+    # of the upstream traffic, and a part-finished pass left whole rows finished
+    # rather than every row partly done. Since 1.0.34 COVER_SPECS holds one size
+    # and a group is one path, so the order question is moot; the group shape is
+    # kept because the launch, the memo and the counters are built on it.
     my @groups;
     my $seen = 0;   # explicit: `last if $seen >= $cap` on the first pass
     for my $rel (@rels) {
@@ -4940,9 +4950,10 @@ sub _coverMaybeEnd {
     # would overwrite the row — acceptable, and visible: the report shows
     # the LAST drain, and its start offset says when that pass began.
     $coverStageOpen = 0;
-    # Reported as four numbers because the property worth asserting is a RATIO:
-    # requests should be about three times releases, since a release's specs
-    # share one upstream download. One merged count cannot show that, and cannot
+    # Reported as separate numbers because the property worth asserting is a
+    # RATIO: requests per release. Since 1.0.34 COVER_SPECS holds one size, so the
+    # two should be equal (it was three while the warm asked for three sizes that
+    # shared one upstream download). One merged count cannot show that, and cannot
     # distinguish a pass that did nothing from a pass that skipped everything.
     _stage('end', 'covers', 'done',
            "$coverFetched request(s) / $coverGroups release(s)"
@@ -4951,16 +4962,16 @@ sub _coverMaybeEnd {
            $coverStageTransient);
 }
 
-# Launch ONE release: every spec, in a single synchronous turn.
+# Launch ONE release: every spec in its group, in a single synchronous turn.
 #
-# THAT THEY GO OUT TOGETHER IS THE WHOLE OPTIMISATION, not an implementation
-# detail. Slim::Web::ImageProxy::getImage queues by the rewritten SOURCE URL and
-# returns early for everyone after the first (`return if scalar @{$queue{$url}} >
-# 1`); _resizeFromFile then resizes EVERY waiting entry to its own spec from that
-# one download. Since the ladder collapsed, a release's specs share a source URL
-# — so issuing them in one turn costs one fetch instead of three. Issue them in
-# separate turns and the first can complete before the others arrive, and we are
-# back to three downloads. It degrades to the old cost, never worse.
+# Since 1.0.34 a group is ONE path (COVER_SPECS holds the unsized cover only),
+# and the download behind it is CoverFetch's: the proxy calls our handler, which
+# fetches the cover over TLS 1.2, joins any device asking for the same cover at
+# the same moment into that one download, and hands the proxy a file. From
+# 0.9.196 to 1.0.33 a group was three paths (150/300/600) that had to go out in
+# one turn so the proxy's own queue (by SOURCE url) shared one download between
+# them; the loop below still issues a group in one turn, which is harmless with
+# one path and keeps that property if a size is ever added back.
 sub _coverLaunch {
     my ($group) = @_;
     $coverRunning++;
