@@ -2203,11 +2203,30 @@ sub _genresFresh {
 }
 
 sub getRecordingMetadata {
-    my ($class, $mbids, $onDone) = @_;
+    my ($class, $mbids, $onDone, %opt) = @_;
     $onDone ||= sub {};
     # Best-effort enrichment: onDone-ALWAYS. A failed/partial fetch resolves onDone with
     # whatever was gathered (cached soft-hit fallbacks included) rather than an error path —
     # a metadata gap must degrade to "no year yet", never stall the async chain. (No onError.)
+    #
+    # wait_until => EPOCH — THE WEEKLY TRACKS LOOKUP ONLY (Browse::_resolveTrending's
+    # recording map and its $fillMeta). Every other caller passes nothing and gets the
+    # behaviour this function has always had: no wait, a refused chunk logged and skipped.
+    #
+    # With a window, the call follows ListenBrainz's back-off up to that moment and no
+    # further. It waits out the shared deadline the other ListenBrainz callers set
+    # (_lbWait), and a chunk refused with a 429 is sent again after the server's stated
+    # reset (_lbResetIn: _lbNoteLimit's arithmetic), up to LB_RETRY_MAX. A wait that would
+    # end past the window is not taken: the chunk is then sent, or dropped, exactly as
+    # without one.
+    #
+    # IT READS THE SHARED DEADLINE BUT NEVER WRITES IT. The callers that honour it (the
+    # genre fill, the follower stats, the album tracklist) would otherwise wait on a
+    # refusal only this lookup met; the genre warm can be running beside the Weekly Tracks
+    # build. They find a spent window themselves, as they always have. Seen live
+    # 2026-10-14: five chunks refused in 0.6 s on the Weekly Tracks map (ledger
+    # `getRecordingMetadata HAS NO 429 BACK-OFF`).
+    my $until = $opt{wait_until};
 
     my @all = grep { $_ } @{ $mbids || [] };
     unless (@all) { $onDone->({}); return; }
@@ -2240,8 +2259,22 @@ sub getRecordingMetadata {
 
     my $next;
     $next = sub {
+        my ($attempt) = @_;
+        $attempt ||= 1;
         my $chunk = shift @chunks;
         unless ($chunk) { $onDone->(\%meta); return; }
+
+        # wait_until only: another caller's deadline is waited out when it ends inside
+        # the window. The chunk goes back to the head of the queue meanwhile.
+        if (defined $until) {
+            my $wait = _lbWait();
+            if ($wait > 0 && Time::HiRes::time() + $wait <= $until) {
+                unshift @chunks, $chunk;
+                Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $wait,
+                                              sub { $next->($attempt) });
+                return;
+            }
+        }
 
         my $csv = join(',', @$chunk);
         (my $safe = $csv) =~ s/([^A-Za-z0-9\-_.~,])/sprintf("%%%02X",ord($1))/ge;
@@ -2272,6 +2305,20 @@ sub getRecordingMetadata {
             # A failed chunk shouldn't sink the rest — log and continue with what we have.
             sub {
                 my $resp = shift;
+                # wait_until only: a 429 is a chunk not yet tried. It is sent again after
+                # the stated reset when that wait ends inside the window. LB_RETRY_MAX()
+                # with parens: the constant is declared further down this file.
+                if (defined $until && _lbIsRateLimited($resp) && $attempt < LB_RETRY_MAX()) {
+                    my $in = _lbResetIn($resp, $attempt);
+                    if (Time::HiRes::time() + $in <= $until) {
+                        $log->info(sprintf('Recording metadata rate-limited — backing off %.1fs (attempt %d)',
+                                           $in, $attempt)) if $log->is_info;
+                        unshift @chunks, $chunk;
+                        Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $in,
+                                                      sub { $next->($attempt + 1) });
+                        return;
+                    }
+                }
                 $log->warn("Recording metadata chunk failed: " . ($resp->error // '?'));
                 $next->();
             },
@@ -2377,6 +2424,10 @@ sub _mergeRecordingMetadata {
 # callers must back off TOGETHER rather than each discovering the limit for
 # itself. A caller that finds a deadline in force waits it out instead of adding
 # to the queue that caused it.
+#
+# ONE DELIBERATE EXCEPTION: getRecordingMetadata's `wait_until` caller (the Weekly
+# Tracks lookup) READS the deadline but never writes it (_lbResetIn, not
+# _lbNoteLimit), so its refusals cannot make these callers wait. See that sub.
 # ---------------------------------------------------------------------------
 use constant LB_RETRY_MAX     => 3;    # attempts per chunk, then give up as before
 use constant LB_BACKOFF_MIN   => 2;    # floor when the server states no reset time
@@ -2417,6 +2468,23 @@ sub _lbIsRateLimited {
     return 1 if $code && $code == 429;
     my $err = eval { $resp->error } // '';
     return $err =~ /\b429\b|too many requests/i ? 1 : 0;
+}
+
+# The back-off _lbNoteLimit would take for this refusal, WITHOUT recording it in the
+# shared deadline. For getRecordingMetadata's wait_until caller (the Weekly Tracks
+# lookup), which follows the back-off without making the other callers wait on a
+# refusal only it met. The same arithmetic as _lbNoteLimit, left untouched beside it;
+# tools/t_recmetabackoff.pl pins the two equal, so they cannot drift apart unseen.
+sub _lbResetIn {
+    my ($resp, $attempt) = @_;
+    my $in;
+    if (ref $resp && $resp->can('headers')) {
+        $in = eval { $resp->headers->header('X-RateLimit-Reset-In') };
+    }
+    $in = LB_BACKOFF_MIN unless defined $in && $in =~ /^\d+(?:\.\d+)?$/ && $in > 0;
+    $in *= $attempt if $attempt && $attempt > 1;
+    $in = LB_BACKOFF_CAP if $in > LB_BACKOFF_CAP;
+    return $in;
 }
 
 # Cache-only read of ONE release group's metadata. The bulk fetcher below has no

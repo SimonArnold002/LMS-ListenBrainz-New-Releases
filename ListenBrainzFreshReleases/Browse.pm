@@ -2336,6 +2336,16 @@ sub _resolveTrending {
             $followers = shift;
             unless (@$followers) { $empty->("no active followed users", 1); return; }
 
+            # THE RECORDING LOOKUP'S WAIT WINDOW. The map and $fillMeta below may wait out
+            # ListenBrainz's rate limit (API::getRecordingMetadata wait_until), but only
+            # until the moment this fan-out's own FANOUT_DEADLINE would fire: the same
+            # `time() + FANOUT_DEADLINE` _fanFollowers arms. Every wait ends inside time the
+            # fan-out is already allowed, so the longest this build can run is unchanged,
+            # and so is what the building flag (BUILDING_MAX), the resolve after it and the
+            # warm chain behind it can see. A fan-out that used its whole 30 s leaves no
+            # window, and the lookup then behaves exactly as it did without one.
+            my $mapBy = time() + FANOUT_DEADLINE;
+
             _fanFollowers($followers,
                 sub {
                     my ($u, $cb) = @_;
@@ -2458,7 +2468,7 @@ sub _resolveTrending {
                                 }
                                 _dbg("trending timing: candidate metadata fill (" . scalar(@need) . ") in " . $dt->() . "ms");
                                 $next->();
-                            });   # onDone-always
+                            }, wait_until => $mapBy);   # onDone-always; the map's window, see $mapBy
                         };
 
                         # LAST year fallback: candidates from UNMAPPED listens have no
@@ -2524,7 +2534,8 @@ sub _resolveTrending {
                         $fillMeta->($fillDates);
                     };
 
-                    @mbids ? Plugins::ListenBrainzFreshReleases::API->getRecordingMetadata(\@mbids, $afterMap)
+                    @mbids ? Plugins::ListenBrainzFreshReleases::API->getRecordingMetadata(\@mbids, $afterMap,
+                                                                       wait_until => $mapBy)
                            : $afterMap->({});
                 });
             }, $force);   # _activeFollowers — stale-follower filter
