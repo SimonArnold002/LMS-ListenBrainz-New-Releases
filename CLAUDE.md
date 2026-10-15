@@ -433,8 +433,8 @@ diff of `Browse.pm` is exactly the `COVER_SPECS` constant and two inline comment
   `network.asyncdns` is at debug on the rig, left on from an earlier investigation.
 
 **`getRecordingMetadata HAS NO 429 BACK-OFF` — found 2026-10-14. A fix on the SHARED function was built and
-REVERTED 2026-10-15 at Simon's call; a fix SCOPED TO THE WEEKLY TRACKS CALLER is BUILT as 1.0.35 2026-10-15,
-committed to dev, not pushed, not installed (last bullet).**
+REVERTED 2026-10-15 at Simon's call; a fix SCOPED TO THE WEEKLY TRACKS CALLER is 1.0.35, committed to dev
+(e0e4054), not pushed, INSTALLED + VERIFIED LIVE 2026-10-15 (last bullet).**
 - **What:** `API::getRecordingMetadata` is the one ListenBrainz caller left off the shared deadline. It
   never checks `_lbWait()` before a chunk, and on a 429 it logs and moves straight on to the next chunk:
   no `_lbNoteLimit`, no retry. `getReleaseGroupMetadata` (0.9.165), `_getUserStats` (0.9.176) and
@@ -451,6 +451,9 @@ committed to dev, not pushed, not installed (last bullet).**
   same unguarded call. The list is cached `TREND_RESOLVED_TTL` (2 days) whatever the map lost. A failed
   chunk writes nothing, so the next build asks again. NOT observed on the list itself: inferred from
   the code.
+- **SUPERSEDED, the next two bullets are the 2026-10-14 proposal: it was built on the shared function and
+  REVERTED.** The shipped fix (1.0.35, last bullet) covers ONLY the Weekly Tracks lookup and never calls
+  `_lbNoteLimit`. Neither difference is a gap.
 - **Same call, other users:** `_enrichYears` (Created-for-You playlists, the follow list) and DSTM's
   recommended pool. One fix covers all of them.
 - **Fix, if wanted:** copy `getReleaseGroupMetadata`'s loop (`API.pm`, the `$next` with `$attempt`):
@@ -498,8 +501,8 @@ committed to dev, not pushed, not installed (last bullet).**
     the self-capturing closure 0.9.95 removed elsewhere (one small leak per call).
   - Field log signature of the build that was tried, for comparison: `Recording metadata rate-limited
     — backing off` would replace `Recording metadata chunk failed: 429 TOO MANY REQUESTS`.
-- **SECOND FIX, SCOPED TO THE CALLER — BUILT as 1.0.35 2026-10-15 (zip sha d9091b2d), committed to dev, NOT
-  pushed, NOT installed, NOT live-verified.** Simon: *"fix the caller so it follows the back off correctly. We cannot change other
+- **SECOND FIX, SCOPED TO THE CALLER — BUILT as 1.0.35 2026-10-15 (zip sha d9091b2d), committed to dev
+  (e0e4054), NOT pushed, INSTALLED + VERIFIED LIVE 2026-10-15 (sub-bullet at the end).** Simon: *"fix the caller so it follows the back off correctly. We cannot change other
   behavouir and it must still maintain the same ebuild and caching priorites we have for the plugin. Check
   this doesnt hit other callers or carries I dont want trade offs"*.
   - **What:** `getRecordingMetadata(..., wait_until => EPOCH)` is OPT-IN. Only `_resolveTrending`'s map and
@@ -538,10 +541,47 @@ committed to dev, not pushed, not installed (last bullet).**
     - window wider than the fan-out §11 | `_enrichYears` passes a window §12
     - the 1.0.34 `API.pm`: 20 red | the 1.0.34 `Browse.pm`: 6 red
     Every other suite gives the same result as on the 1.0.34 tree.
-  - **Live check owed, after a build and install:** with debug logging on, a warm or cold Weekly Tracks build
-    that meets a spent window logs `Recording metadata rate-limited — backing off Xs (attempt N)` instead of
+  - **What to look for in a log:** with the plugin category at INFO or DEBUG, a Weekly Tracks build that
+    meets a spent window logs `Recording metadata rate-limited — backing off Xs (attempt N)` instead of
     `Recording metadata chunk failed: 429`. `trending timing: mapped N recordings in Xms` shows the time it
     cost. The warning still appears when the window has no room left; that is by design.
+  - **VERIFIED LIVE 2026-10-15** (`warmstats` `plugin_version` 1.0.35). The Weekly Tracks Refresh row was fired
+    over JSON-RPC (Dining Room, browse only, no playback) at 22:32:45. The catch-up warm 180 s after the
+    restart ran beside it: the 10-14 overlap again, unplanned. Log at DEBUG:
+    - 22:32:52.27 stats fan-out done (13 followers, re-fetched since the caches had expired, 4.2 s).
+      52.32 `RG metadata rate-limited — backing off 2.0s`: the genre warm's own back-off, unchanged.
+    - 52.417 `Recording metadata rate-limited — backing off 2.0s (attempt 1)`: the Weekly Tracks map, the only
+      caller with a window; its next request cannot go out before the 2 s timer.
+    - 52.435 `Recording metadata chunk failed: 429`: the warm's playlist year lookup (`_enrichYears`, no
+      window). It dropped the chunk and moved on as it always has; that playlist logged `resolved … 50/50`
+      21 ms later. **The other callers are unchanged, seen live.**
+    - No other `chunk failed` in the build, so every map chunk came back. `mapped 250 recordings in 4663ms`
+      includes the 2 s wait. `candidate metadata fill (14)`, where the 10-14 build (map refused) needed ~80.
+      Build total 17.96 s (resolve 5.0 s), far inside `BUILDING_MAX`.
+    - The new list: 50 tracks, no artist or album twice, a year on all 50 (the 10-14 list scored the same on
+      those counts). 36 of the 50 tracks are in both lists: a day of new listens, not attributable to the fix.
+  - **THE PLAYLIST REFUSAL IN THAT RUN, measured 2026-10-15 (Simon asked whether playlists need the same
+    back-off). Logged, NOT built.**
+    - **What spent the window:** ~37 ListenBrainz requests in the 4.7 s before 22:32:52.4, counted from
+      `network.asyncdns` (one resolve line per request; still at DEBUG on the rig). About 27 were the Weekly
+      Tracks rebuild: the following list, a last-listen check per follower (13) and weekly stats per follower
+      (13). The rest came from the catch-up warm: two feeds, the playlist listing and the genre fill.
+    - **The overlap was the TEST.** A forced Weekly rebuild landed on the warm's playlist stage. A warm on its
+      own runs the follower builds AFTER the playlists (chained off the queue draining). The 05:16 warm that
+      day logged no refusal at all, and the whole log (01:04 to 22:33) holds only this run's three lines.
+    - **Cost: none visible.** All four playlists show a year on every track (50/50, 48/48, 49/49, 50/50),
+      including `8cf875a2`, whose request was refused. A dated row older than `RECMETA_AGE` (30 days) is
+      asked for again, and the stored row is served when that fails. The playlist dates from W/C 14
+      September.
+    - **When it COULD cost:** brand-new tracks with no stored year, whose request lands in a spent window. The
+      playlist is then cached complete without those years and the warm skips it until it changes. The
+      writers that could spend the window during the playlist stage: the genre fill (started at the top of
+      `warmCache`), or a view or manual rebuild like this one. Not observed. The follow list (`_resolveFollow`)
+      and DSTM have the same shape.
+    - **Simon 2026-10-15: "that part of LB is pretty much broken at the moment, they have said as much until
+      they update their infrastructure".** It matches the rig: the newest Created for You playlists are W/C 14
+      September and W/C 24 August, so no new tracks are arriving to need a year. Revisit only when ListenBrainz
+      generates playlists again AND a warm logs a refused playlist year lookup with years missing on screen.
 
 ## Slow artwork / server freezes — investigation 2026-09-21 (NO code changed, fix NOT designed)
 
@@ -1238,7 +1278,7 @@ because line numbers rot on the next edit.
 | 1.0.3 review — THREE findings. (1) the trending-albums streaming gate was unpaced — `$warm` off `$onPending`, plus `$pumping`/`$gapTimer`, built 1.0.4; a paced gate times out into the 1h TTL: ACCEPTED, Simon's call. (2) `_buildingEnd` freed a NEWER pass's flag after the backstop expired — the flag is now a token. (3) a synchronous Spotify refusal skipped the paced gap — the resolvers signal it, `$holding` stops the loop. (2)+(3) built 1.0.5. **Round CLOSED by Simon 2026-09-16.** Closes those defects only | C | `CLOSED IN THE 1.0.3 REVIEW —` |
 | 1.0.5 review (round four on the back-off): NO findings — records what was checked across all three fixes, and one PRE-1.0.4 observation deliberately not reported (the albums gate files a refused album as a drop). Round CLOSED by Simon; pushed to `dev`. Not a suppression of the fix code | C | `CLOSED IN THE 1.0.5 REVIEW —` |
 | Slow artwork / server freezes: cold archive.org cover fetch freezes LMS. Cause FOUND (Discography §A3 `THE FREEZE IS TLS 1.3`: `Net::HTTPS::NB`'s blocking read under TLS 1.3), NOT resizing/size/DNS/HQPlayer. Lying markers FIXED in 1.0.18 (the warm asks the proxy's cache, key = slash-less + url-DECODED; `lbf:imgwarm:` retired; failures held 1d via `lbf:imgmiss:`). Archive covers downloaded over TLS 1.2 by CoverFetch since 1.0.34 (built, not installed); LBF's other HTTPS calls still TLS 1.3 | B | `SLOW ARTWORK / SERVER FREEZES` |
-| `getRecordingMetadata` has no 429 back-off (5 refused chunks on the Weekly Tracks map, 2026-10-14). A fix on the SHARED function was REVERTED 2026-10-15 (Simon): it changed playlists, follow list and DSTM, which always worked. A CALLER-SCOPED fix is BUILT as 1.0.35 2026-10-15: opt-in `wait_until` on the Weekly Tracks map and `$fillMeta` only, every wait inside the fan-out's own 30 s. It READS the shared deadline and never WRITES it (deliberate, not a finding); other callers are unchanged | top | `getRecordingMetadata HAS NO 429 BACK-OFF` |
+| `getRecordingMetadata` has no 429 back-off (5 refused chunks on the Weekly Tracks map, 2026-10-14). A fix on the SHARED function was REVERTED 2026-10-15 (Simon): it changed playlists, follow list and DSTM, which always worked. A CALLER-SCOPED fix is BUILT as 1.0.35 2026-10-15: opt-in `wait_until` on the Weekly Tracks map and `$fillMeta` only, every wait inside the fan-out's own 30 s. It READS the shared deadline and never WRITES it (deliberate, not a finding); other callers are unchanged. VERIFIED LIVE 2026-10-15 | top | `getRecordingMetadata HAS NO 429 BACK-OFF` |
 | 1.0.34: archive covers downloaded by `CoverFetch` over TLS 1.2 (handler ungated, coalesced per source url, file hand-off, one retry, none on 404); source front-500; the warm asks for the UNSIZED cover only (`COVER_SPECS ['']`) — Simon 2026-10-14. HOLD_MAX / queue / Discogs NOT ported, deliberately | top | `## Cover downloads over TLS 1.2` |
 | ONE cached rendition is NOT enough and Qobuz does not do that: LMS refetches the SOURCE for any size it does not hold (measured 1.78s vs 0.04s; Qobuz 0.117s vs 0.042s). The measurement stands; **the 2026-09-23 decisions are SUPERSEDED 1.0.34** (Simon 2026-10-14): `COVER_SPECS ['']`, the unsized cover only, because no client asks for any other; source `front-500` | A3 | `Warming ONE rendition` |
 | Slow-artwork rework 1.0.16–1.0.31 (truthful warm via the proxy's own cache, `lbf:imgmiss:` holds + daily retry, provenance on `%coverRank`, saved last warm, home shelves = browse): every round CLOSED by Simon 2026-09-23, pushed to `dev`; cumulative review NO findings. Closes those defects only; the code is open to review. 1.0.31 NOT installed | C | `ALL REVIEW ROUNDS 1.0.16–1.0.31 CLOSED` |
@@ -2351,8 +2391,8 @@ part of the plugin zip, so no zip rebuild / sha bump is needed when they change.
 
 ## Current Version
 
-**1.0.35** — built 2026-10-15 (zip sha d9091b2d), **committed to dev, NOT pushed, NOT installed, NOT
-live-verified, NOT reviewed.** One change on 1.0.34: the Weekly Tracks recording lookup (the album map and
+**1.0.35** — built 2026-10-15 (zip sha d9091b2d), **committed to dev (e0e4054), NOT pushed, INSTALLED +
+VERIFIED LIVE 2026-10-15, NOT reviewed.** One change on 1.0.34: the Weekly Tracks recording lookup (the album map and
 `$fillMeta`) follows ListenBrainz's 429 back-off, through an opt-in `wait_until` on `getRecordingMetadata`;
 every wait ends inside the follower fan-out's own 30 s. It reads the shared deadline and never writes it.
 Every other caller is unchanged. Suite `tools/t_recmetabackoff.pl`. Full record and the live check owed:
