@@ -7,6 +7,13 @@
 #
 # WHAT THIS EXISTS FOR (measured on the live server 2026-08-22, not inferred).
 #
+# 1.0.34 REWROTE THIS SUITE'S PREMISE, deliberately. The warm now asks for ONE
+# rendition, the UNSIZED cover (COVER_SPECS ['']): Material 6.4.12+ asks a plugin
+# row for exactly that, the Default skin asks _50x50_o / _100x100_o, and Classic
+# shows no row covers, so the 150/300/600 renditions below served nobody. And the
+# download behind it is CoverFetch's (TLS 1.2, front-500; tools/t_coverfetch.pl),
+# not the proxy's. Points 1 and 2 are kept as the history that led here.
+#
 # 1. THE SIZE TABLE. `Slim::Web::ImageProxy->getRightSize($spec, \%sizes)` returns
 #    the value of the SMALLEST key >= the requested dimension and UNDEF when
 #    nothing in the table is big enough — so a `|| '<smallest>'` fallback fires on
@@ -32,21 +39,21 @@
 # tools/bench_walk.pl trick) so the assertions track the code rather than a
 # paraphrase of it. No LMS needed.
 #
-#   1. Size table   — 150/300 unchanged, 600 and the now-playing specs no longer
-#                     fall through to the smallest file.
-#   2. Path shape   — the warmed strings equal Material's, spec spliced before the
-#                     extension, for all three specs.
+#   1. Wiring       — coverartarchive.org registered to CoverFetch::handler,
+#                     ungated; no size ladder; every size is ONE front-500 url.
+#   2. Path shape   — the warmed string is exactly the unsized path Material
+#                     requests, JPEG, and nothing sized is warmed.
 #   3. Queueing     — pref off, no artwork, the cap, the already-warm skip, the
 #                     cross-feed dedupe, newest-first ordering.
 #   4. The runner   — never more than the idle width in flight, the counter
 #                     returning to zero, the marker written under the proxy's
 #                     own 30-day life, and an auth refusal abandoning the pass.
 #
-# ANTI-TEST: point LBF_PLUGIN / LBF_BROWSE at a mutated copy.
-#   * restore `500 => '500'` as the ceiling with `|| '250'`  -> section 1 fails.
-#   * re-anchor the url rewrite as `s|/front-\d+$|...|`       -> section 1 fails.
+# ANTI-TEST: point LBF_PLUGIN / LBF_BROWSE / LBF_API / LBF_COVERFETCH at a mutated copy.
+#   * gate the registration on useLocalImageproxy again       -> section 1 fails.
+#   * re-anchor sourceUrl as `s{/front-\d+$}{...}`            -> section 1 fails.
 #   * drop the `.jpg` from coverArtUrl (LBF_API)              -> section 2 fails.
-#   * change the spec splice to append after the extension    -> section 2 fails.
+#   * put the three sizes back in COVER_SPECS                 -> sections 2-4 fail.
 #
 # Exit 0 = all good. Exit 1 = at least one regressed.
 use strict;
@@ -206,85 +213,65 @@ sub reads { return scalar(@Slim::Web::ImageProxy::Cache::GETS) + ($T::cache->{ge
 sub reset_reads { @Slim::Web::ImageProxy::Cache::GETS = (); $T::cache->{gets} = 0; return }
 
 # ==========================================================================
-section('1. every spec resolves to ONE source url, so the proxy can coalesce');
+section('1. the handler is CoverFetch, ungated, and every size is ONE source url');
 # ==========================================================================
-# THIS SECTION INVERTED IN 0.9.196, and the old assertions are kept below as
-# anti-tests rather than deleted. It used to check that the size LADDER picked
-# the right CAA size per spec. The ladder is the bug: mapping each spec to a
-# different CAA size means three different SOURCE URLs, and
-# Slim::Web::ImageProxy::getImage queues by the source url — so three specs of one
-# release could never share a download. Collapsing them to one url is what turns
-# three upstream fetches into one, and the table's absence is now the property.
+# REWRITTEN IN 1.0.34, deliberately. Until then this section lifted the url
+# rewrite out of Plugin.pm's handler and checked it sent Material's three specs to
+# ONE front-1200 url (0.9.196: three sizes sharing one proxy download). Since
+# 1.0.34 the handler is CoverFetch::handler: it DOWNLOADS the cover itself, over
+# TLS 1.2, at front-500 (Simon, 2026-10-14: "500 will suffice"), and the warm asks
+# for the unsized cover only. tools/t_coverfetch.pl drives the downloader; this
+# section pins the wiring and the url rule, lifted from CoverFetch.pm itself.
 
-ok($psrc !~ /getRightSize\(\$spec/,
-   'the getRightSize size table is GONE from the handler');
-ok(scalar($psrc =~ /UNIVERSAL::can\('Slim::Web::ImageProxy',\s*'getRightSize'\)/),
-   '...but the registration guard still probes for it as a version check');
+# Comments stripped: Plugin.pm's own comment names getRightSize to say "do not
+# reinstate it", which a whole-file match would read as the thing being back.
+(my $pcode = $psrc) =~ s/^\s*#.*$//mg;
+ok($pcode !~ /getRightSize/, 'no size ladder (getRightSize) anywhere in Plugin.pm');
+ok($pcode !~ /\$url\s*=~\s*s.*front/, 'the handler no longer rewrites the url itself');
+ok(scalar($pcode =~ /registerHandler\(\s*match\s*=>\s*qr\/coverartarchive\\\.org\/,\s*func\s*=>\s*\\&Plugins::ListenBrainzFreshReleases::CoverFetch::handler/s),
+   'coverartarchive.org is registered to CoverFetch::handler');
+# UNGATED, and the warm depends on it: with no handler an UNSIZED https request is
+# answered with a 301 (ImageProxy::getImage), which caches nothing, so every cover
+# the warm asks for would be recorded as a miss.
+ok($pcode !~ /useLocalImageproxy/, '...and the registration is UNGATED (no useLocalImageproxy test)');
+ok(scalar($pcode =~ /CoverFetch::init\(\)/), 'CoverFetch::init runs at startup (leftover files cleared)');
 
-# THE REWRITE ITSELF, not just what it resolves to. Lifted VERBATIM from the
-# shipped handler for the usual reason. Delimiter-agnostic on purpose: pinning the
-# extraction to `s{...}` would mean a reverted handler failed to PARSE rather than
-# failing an assertion, and "the line looks different" is a much weaker claim than
-# "the rewrite no longer works".
-my ($rewrite_src) = $psrc =~ /^(\s*\$url =~ s.*?\/front.*?;)$/ms;
-ok(defined $rewrite_src, 'the CAA url rewrite is still there to extract');
+my $CFSRC = $ENV{LBF_COVERFETCH}
+         || File::Spec->catfile($ROOT, 'ListenBrainzFreshReleases', 'CoverFetch.pm');
+my $cfsrc = slurp($CFSRC);
+my ($src_size) = $cfsrc =~ /use constant SOURCE_SIZE\s*=>\s*(\d+)/;
+is_count($src_size // 0, 500, 'the source size is front-500');
+my $source_ok = eval "package T::CF; use constant SOURCE_SIZE => " . ($src_size // 0) . ";\n"
+                   . grab($cfsrc, 'sourceUrl') . " 1;";
+ok($source_ok, 'sourceUrl lifts and compiles') or print "        ($@)\n";
+# The size asked never reaches the url: the handler hands sourceUrl the url alone.
+ok(scalar(grab($cfsrc, 'handler') =~ /sourceUrl\(\$url\)/),
+   'the handler builds the source from the url alone, whatever size was asked');
 
-# COMPILED STANDALONE, AND THAT IS ITSELF THE ASSERTION. After the collapse the
-# rewrite depends on nothing but $url — no computed size, no table lookup — so it
-# must eval cleanly in a sub that supplies only ($url, $spec). Reinstating a
-# ladder reintroduces a `$size` this scope does not have, and that is caught here
-# as a FAIL rather than as a die.
-#
-# It must NOT die: the suite once lost every later assertion in the file because a
-# failing check then died on the very thing it was asserting about, so a real
-# regression reported one failure and hid the rest.
-my $rewrite_ok = 0;
-if (defined $rewrite_src) {
-    $rewrite_ok = eval "sub caa_rewrite { my (\$url, \$spec) = \@_; $rewrite_src return \$url; } 1;" ? 1 : 0;
-}
-ok($rewrite_ok, 'the rewrite compiles depending on $url alone — no size to compute');
-
-if (!$rewrite_ok) {
-    ok(0, "SKIPPED (rewrite would not compile): $_") for
-        ('all three specs rewrite to one url', 'that url is front-1200',
-         'extension-less url unchanged', 'release-group url shape',
-         'matches what coverArtUrl ships', 'lands front-1200',
-         'non-front path left alone');
-}
-elsif (1) {
-    my $J = 'https://coverartarchive.org/release/x/front-250.jpg';
-    my $B = 'https://coverartarchive.org/release/x/front-250';
-    my $G = 'https://coverartarchive.org/release-group/y/front-250.jpg';
-
-    # THE COALESCING PROPERTY, stated directly: the three specs Material asks for
-    # must produce ONE string. This is the assertion the whole stage rests on —
-    # if these ever differ again, every release costs three downloads and nothing
-    # else in this file would notice.
-    my @out = map { caa_rewrite($J, $_) } qw(_150x150_f _300x300_f _600x600_f);
-    is_count(scalar(keys %{{ map { $_ => 1 } @out }}), 1,
-             'all three of Material\'s specs rewrite to ONE source url');
-    ok($out[0] eq 'https://coverartarchive.org/release/x/front-1200.jpg',
-       '...and that url is front-1200, the only size that never upscales at 600');
-
-    ok(caa_rewrite($B, '_600x600_f') eq 'https://coverartarchive.org/release/x/front-1200',
-       'an extension-less url still behaves exactly as it always did');
-    ok(caa_rewrite($G, '_150x150_f') eq 'https://coverartarchive.org/release-group/y/front-1200.jpg',
+if ($source_ok) {
+    my $su = \&T::CF::sourceUrl;
+    ok($su->('https://coverartarchive.org/release/x/front-250.jpg')
+         eq 'https://coverartarchive.org/release/x/front-500.jpg',
+       'front-250.jpg -> front-500.jpg, extension kept');
+    ok($su->('https://coverartarchive.org/release/x/front-1200')
+         eq 'https://coverartarchive.org/release/x/front-500',
+       'an extension-less url rewrites too');
+    ok($su->('https://coverartarchive.org/release-group/y/front-250.jpg')
+         eq 'https://coverartarchive.org/release-group/y/front-500.jpg',
        'the release-GROUP url shape rewrites too (trending / MuSpy rows)');
-
-    # The regression this guards, stated as the property rather than the pattern:
-    # whatever coverArtUrl builds must still be rewritable, or the handler is dead.
-    # The pattern used to be anchored `/front-\d+$`, so the moment coverArtUrl
-    # started naming `.jpg` it matched nothing and every spec was served from
-    # whatever size the row happened to carry.
-    my $live = Plugins::ListenBrainzFreshReleases::API->coverArtUrl(
-                   { caa_release_mbid => 'zz' });
-    ok(caa_rewrite($live, '_600x600_f') ne $live,
-       "the rewrite actually matches what coverArtUrl ships today ($live)");
-    ok(scalar(caa_rewrite($live, '_600x600_f') =~ m{/front-1200(\.\w+)?$}),
-       '...and lands front-1200 at the end of the path');
-    ok(caa_rewrite('https://coverartarchive.org/release/x/back-250.jpg', '_600x600_f')
+    # The regression the old section guarded, as a property: whatever coverArtUrl
+    # builds must still be rewritable (the pattern was once anchored `/front-\d+$`,
+    # and the moment coverArtUrl named `.jpg` it matched nothing).
+    my $live = Plugins::ListenBrainzFreshReleases::API->coverArtUrl({ caa_release_mbid => 'zz' });
+    ok($su->($live) ne $live, "the rewrite matches what coverArtUrl ships today ($live)");
+    ok(scalar($su->($live) =~ m{/front-500\.jpg$}), '...and lands front-500.jpg at the end of the path');
+    ok($su->('https://coverartarchive.org/release/x/back-250.jpg')
          eq 'https://coverartarchive.org/release/x/back-250.jpg',
        'a path that is not /front-<n> is left alone');
+}
+else {
+    ok(0, "SKIPPED (sourceUrl would not compile): $_")
+        for ('front-500', 'extension-less', 'release-group', 'coverArtUrl', 'end of path', 'non-front');
 }
 
 # THE ANTI-TEST, kept live rather than described in a comment: reinstating the
@@ -599,16 +586,20 @@ reset_world();
 $n = 0;
 T::_warmCovers([ rel() ], 'test');
 
-ok(warmed_count() == 3, 'one cover produces exactly three requests (one per spec)');
+# ONE SIZE SINCE 1.0.34, and which one is the property. Material 6.4.12+ asks a
+# plugin row for the UNSIZED cover (its mapIcon overwrites the sized url with the
+# raw icon; measured 2026-10-14 on the rig: every LBF cover request was
+# `.../image.jpg`), the Default skin asks _50x50_o / _100x100_o and Classic shows
+# no row covers — so the old 150/300/600 renditions served nobody, and the warm
+# fetched three downloads' worth of resizes to fill keys no client read.
+is_count(scalar(@{ T::COVER_SPECS() }), 1, 'COVER_SPECS holds ONE size');
+ok((T::COVER_SPECS()->[0] // 'undef') eq '', '...and it is the UNSIZED cover (the empty spec)');
+ok(warmed_count() == 1, 'one cover produces exactly ONE request');
 my @paths = warmed_paths();
-ok(scalar(grep { $_ eq $EXPECT . '_150x150_f' . $EXT } @paths),
-   'list row, standard dpi: ' . $EXPECT . '_150x150_f' . $EXT);
-ok(scalar(grep { $_ eq $EXPECT . '_300x300_f' . $EXT } @paths),
-   'list row hi-dpi / grid standard dpi: ..._300x300_f' . $EXT);
-ok(scalar(grep { $_ eq $EXPECT . '_600x600_f' . $EXT } @paths),
-   'grid tile hi-dpi: ..._600x600_f' . $EXT);
-ok(!scalar(grep { /\Q$EXT\E_/ } @paths),
-   'the spec goes BEFORE the extension — no path ends up as image' . $EXT . '_150x150_f');
+ok(scalar(grep { $_ eq $EXPECT . $EXT } @paths),
+   'the warmed path is the unsized one Material 6.4.12+ requests: ' . $EXPECT . $EXT);
+ok(!scalar(grep { /_\d+x\d+_[a-z]/ } @paths),
+   'no sized spec is warmed (150/300/600 serve no client since Material 6.4.12)');
 
 # THE EXTENSION ITSELF, asserted rather than merely followed. `proxiedImage`
 # defaults to `.png` for an extension-less source URL, and CAA's `/front-250`
@@ -625,46 +616,24 @@ ok(scalar($SRCURL =~ m{/front-\d+\.jpg$}),
 ok(!scalar(grep { /_1024x1024_f|_2048x2048_f/ } @paths),
    'the now-playing specs are deliberately not warmed');
 
-# RELEASE-MAJOR, AND THE THREE SPECS MUST TRAVEL TOGETHER. This assertion
-# INVERTED in 0.9.196 and the reason is worth keeping, because the old one was
-# correct for its own world.
-#
-# 0.9.189 made the queue spec-major: with three DIFFERENT source urls a release's
-# three specs cost three downloads, so a part-finished release-major pass left
-# most rows with no cover at the size a list row asks for. Spec-major meant the
-# first third of the work gave EVERY row its list-row cover.
-#
-# Collapsing the ladder removes that premise. The three specs now share one
-# download, so grouping them costs a third of the upstream traffic AND finishes
-# whole rows. Grouping is also what makes coalescing possible at all: the proxy
-# queues by source url and only shares a download between requests that are in
-# flight TOGETHER. Both orderings queue exactly the same paths, so only the order
-# distinguishes them — a set comparison cannot see this.
+# ONE GROUP PER RELEASE, ONE PATH PER GROUP (1.0.34). From 0.9.196 to 1.0.33 a
+# group held a release's three specs, which had to be in flight together so the
+# proxy (queueing by source url) shared one download between them; the spec-major
+# vs release-major question this block used to pin is moot with one size. What is
+# left to pin: one queue entry per release, each holding exactly one path, and
+# the order newest-first.
 {
     reset_world(); $n = 0;
     my $N = 12;
     T::_warmCovers([ map { rel() } 1 .. $N ], 'test');
     my @ordered = warmed_paths();
-    ok(scalar(@ordered) == $N * 3, "$N covers queue " . ($N * 3) . ' requests');
-
-    # One entry per RELEASE, each holding every spec.
+    ok(scalar(@ordered) == $N, "$N covers queue $N requests, one each");
     is_count(queued_groups() + $T::coverRunning, $N,
-             'the queue holds one GROUP per release, not one entry per request');
-
-    # The property, stated over the path strings rather than the structure: the
-    # first three requests belong to ONE release and cover all three specs.
-    my @first = @ordered[0 .. 2];
-    my %specs = map { /(_\d+x\d+_f)/ ? ($1 => 1) : () } @first;
-    is_count(scalar(keys %specs), 3,
-             'the first three requests are the three SPECS of one release');
-    my %bases = map { my $b = $_; $b =~ s/_\d+x\d+_f//; ($b => 1) } @first;
-    is_count(scalar(keys %bases), 1,
-             '...and they share ONE source path, which is what lets the proxy coalesce');
-
-    # And the old ordering is now the failure: spec-major would put twelve
-    # different releases' list-row covers first.
-    ok(scalar(grep { /_150x150_f/ } @first) == 1,
-       'NOT spec-major — the first three are not twelve rows\' list covers');
+             'the queue holds one GROUP per release');
+    ok(!scalar(grep { scalar(@$_) != 1 } @T::coverQueue),
+       '...and every queued group is a single path');
+    my %bases = map { ($_ => 1) } @ordered;
+    is_count(scalar(keys %bases), $N, '...and no path is queued twice');
     reset_world();
 }
 # THE MARKER NAMES ITS OWN PATH. Checked over a warm big enough to leave entries
@@ -696,8 +665,8 @@ ok(warmed_count() == 0, 'a release with no cover art contributes nothing');
 
 reset_world(); $n = 0;
 T::_warmCovers([ map { rel() } 1 .. (T::COVER_WARM_MAX() + 25) ], 'test');
-ok(warmed_count() == T::COVER_WARM_MAX() * 3,
-   'the pass is capped at COVER_WARM_MAX releases (' . T::COVER_WARM_MAX() . ' x 3 requests)');
+ok(warmed_count() == T::COVER_WARM_MAX(),
+   'the pass is capped at COVER_WARM_MAX releases (' . T::COVER_WARM_MAX() . ' requests, one each)');
 
 # The cap is a constant, so rather than swapping it, assert the ORDER: a capped
 # pass has to warm what the view puts at the TOP, which is the newest release.
@@ -708,11 +677,13 @@ ok(scalar($HTTP_GETS[0] =~ /mbid-0002/),
    'the newest release is warmed first (2026-08-31, given to us out of order)');
 
 reset_world(); $n = 0;
-my $r = rel();
-mark_warm($EXPECT . '_300x300_f' . $EXT);
-T::_warmCovers([ $r ], 'test');
-ok(warmed_count() == 2, 'a spec the image proxy already holds is not fetched again');
-ok(!scalar(grep { /_300x300_f/ } warmed_paths()), '...and it is the right one that was skipped');
+my $r  = rel();
+my $r2 = rel();
+mark_warm($EXPECT . $EXT);               # $EXPECT is mbid-0001's path: $r's
+T::_warmCovers([ $r, $r2 ], 'test');
+ok(warmed_count() == 1, 'a cover the image proxy already holds is not fetched again');
+ok(!scalar(grep { /mbid-0001/ } warmed_paths()) && scalar(grep { /mbid-0002/ } warmed_paths()),
+   '...and it is the held one that was skipped, the other still fetched (control)');
 
 reset_world(); $n = 0;
 my $shared = rel();
@@ -735,29 +706,21 @@ section('4. the runner');
 # absence of parallelism, which is the property that actually matters: never more
 # than COVER_CONCURRENCY in flight, and every queued path eventually fetched.
 reset_world(); $n = 0;
-my @many = map { rel() } 1 .. 10;      # 10 covers x 3 specs = 30 requests
+my @many = map { rel() } 1 .. 10;      # 10 covers, one size each = 10 requests
 T::_warmCovers(\@many, 'test');
 my $queued = warmed_count();
-ok($queued == 30, 'ten covers, thirty requests in total');
-# THE UNIT CHANGED IN 0.9.196 AND THAT IS THE ASSERTION. COVER_CONCURRENCY now
-# bounds RELEASES, and a release is three local requests sharing one upstream
-# download — so the fan-out is 3x the bound in requests and exactly the bound in
-# downloads. Reading this in requests is how someone "tidying" the constant would
-# silently triple the load on the LMS handler pool.
-ok(scalar(@HTTP_GETS) == T::COVER_CONCURRENCY_IDLE() * 3,
-   'the runner opens COVER_CONCURRENCY_IDLE (' . T::COVER_CONCURRENCY_IDLE() . ') RELEASES at once, i.e. '
-   . (T::COVER_CONCURRENCY_IDLE() * 3) . ' requests');
+ok($queued == 10, 'ten covers, ten requests in total');
+# COVER_CONCURRENCY bounds RELEASES (0.9.196). Since 1.0.34 a release is ONE local
+# request (one size) and one download, so the bound in releases, requests and
+# downloads is the same number; from 0.9.196 to 1.0.33 it was 3x in requests.
+ok(scalar(@HTTP_GETS) == T::COVER_CONCURRENCY_IDLE(),
+   'the runner opens COVER_CONCURRENCY_IDLE (' . T::COVER_CONCURRENCY_IDLE() . ') releases at once, one request each');
 ok($T::coverRunning == T::COVER_CONCURRENCY_IDLE(),
    '...and its in-flight counter agrees, counting releases');
 {
-    # ...and those requests really are whole releases, not a slice across many:
-    # three specs each, one source path each. This is the coalescing precondition.
-    my %base;
-    for my $u (@HTTP_GETS) { (my $b = $u) =~ s/_\d+x\d+_f//; $base{$b}++ }
+    my %base = map { ($_ => 1) } @HTTP_GETS;
     is_count(scalar(keys %base), T::COVER_CONCURRENCY_IDLE(),
-             'the in-flight requests cover exactly COVER_CONCURRENCY source urls');
-    ok(!scalar(grep { $_ != 3 } values %base),
-       '...and every one of them has all three of its specs in flight together');
+             'the in-flight requests are COVER_CONCURRENCY different covers');
 }
 ok(scalar($HTTP_GETS[0] =~ m{^http://127\.0\.0\.1:9000/imageproxy/}),
    'it is addressed to our OWN server, on the configured http port');
@@ -796,7 +759,7 @@ is_count(scalar(keys %T::coverWarm), $queued,
     local $HTTP_MODE = 'die';
     my @warn;
     local $SIG{__WARN__} = sub { push @warn, $_[0] };
-    T::_warmCovers([ map { rel() } 1 .. 60 ], 'test');   # 180 requests
+    T::_warmCovers([ map { rel() } 1 .. 60 ], 'test');   # 60 requests
     ok(!scalar(grep { /Deep recursion/i } @warn),
        'a run of launch failures does not recurse the pump (the re-entrancy guard)');
     # 0.9.197: the drain now SPANS TURNS — 60 releases against COVER_SCAN_BUDGET is
@@ -823,7 +786,7 @@ ok(scalar(grep { /refused a local request/ } @{ $LOG->{info} }), '...and says so
 # The already-in-flight requests still land; what must NOT happen is the queue
 # being picked back up. Nothing beyond the initial fan-out is ever launched.
 http_settle() while @HTTP_PENDING;
-ok(scalar(@HTTP_GETS) == T::COVER_CONCURRENCY_IDLE() * 3,
+ok(scalar(@HTTP_GETS) == T::COVER_CONCURRENCY_IDLE(),
    'no further requests are made after the refusal — only the initial fan-out');
 
 # --------------------------------------------------------------------------
@@ -872,28 +835,10 @@ ok(scalar(@HTTP_GETS) == T::COVER_CONCURRENCY_IDLE() * 3,
     is_count($T::coverGroups, 0, '...and it is not counted as a download');
     reset_world();
 }
-{
-    # A PARTLY warm release still fetches the missing spec — the skip must be per
-    # path, not per group, or one warm spec would suppress two cold ones.
-    reset_world(); $n = 0;
-    my $r    = rel();
-    my $src  = Plugins::ListenBrainzFreshReleases::API->coverArtUrl($r);
-    my $base = Slim::Web::ImageProxy::proxiedImage($src);
-    my ($first) = @{ +T::COVER_SPECS() };
-    (my $warm = $base) =~ s/(\.\w+)$/$first$1/;
-    mark_warm($warm);
-
-    T::_warmCovers([ $r ], 'test');
-    is_count(scalar(@HTTP_GETS), scalar(@{ +T::COVER_SPECS() }) - 1,
-             'a partly-warm release fetches only the specs it is missing');
-    ok(!scalar(grep { /\Q$first\E/ } @HTTP_GETS),
-       '...and the already-warm spec is the one that was skipped');
-    is_count($T::coverGroups, 1,
-             '...and it still counts as one download, since the rest coalesce');
-    http_settle() while @HTTP_PENDING;
-    is_count($T::coverRunning, 0, '...and the group completes cleanly afterwards');
-    reset_world();
-}
+# (A "partly warm release" block lived here until 1.0.34: with three specs a
+# release could be warm at one size and cold at two, and the skip had to be per
+# path. With one size a release is warm or it is not; the per-path skip itself is
+# pinned by the block above and by section 3.)
 
 # ==========================================================================
 section('4b. the browsing brake — one compromise number becomes two');
@@ -928,8 +873,8 @@ section('4b. the browsing brake — one compromise number becomes two');
     T::_warmCovers([ map { rel() } 1 .. 20 ], 'test');
     is_count($T::coverRunning, T::COVER_CONCURRENCY_BROWSING(),
              'a warm started while browsing runs at the browsing width');
-    is_count(scalar(@HTTP_GETS), T::COVER_CONCURRENCY_BROWSING() * 3,
-             '...which is that many RELEASES, so that many times three requests');
+    is_count(scalar(@HTTP_GETS), T::COVER_CONCURRENCY_BROWSING(),
+             '...which is that many RELEASES, one request each');
     reset_world();
 }
 
@@ -1286,12 +1231,12 @@ section('5. people you follow — trending albums warm their covers too');
     my $rowUnmapped = Slim::Web::ImageProxy::proxiedImage($urlUnmapped);
     for my $pair ([ $rowMapped, 'a mapped album' ], [ $rowUnmapped, 'an UNMAPPED stats row (release-group art)' ]) {
         my ($base, $what) = @$pair;
-        (my $want = $base) =~ s/(\.\w+)$/_150x150_f$1/;
-        ok(scalar(grep { $_ eq $want } @paths),
+        # The UNSIZED path since 1.0.34: the row's own proxied url, exactly.
+        ok(scalar(grep { $_ eq $base } @paths),
            "$what warms the exact path its row will request");
     }
 
-    # THE HALF THAT WAS MISSING. Two rows with art, three specs each, and nothing
+    # THE HALF THAT WAS MISSING. Two rows with art, one size each (three until 1.0.34), and nothing
     # else — in particular NO release-group cover for the mapped row, which is what
     # 0.9.191 queued and no client would ever ask for. The bare aggregate contributes
     # nothing. Counting is the only way to see work that is correct but unwanted.
@@ -1940,7 +1885,7 @@ section('4h. the warm tells the truth (1.0.18): the proxy decides, not a marker'
     http_settle() while @HTTP_PENDING;
     Slim::Utils::Timers::fire_all();
     my ($end) = grep { $_->[0] eq 'end' } @stage;
-    ok($end && $end->[3] =~ /\b6 not cached\b/ && $end->[3] =~ /\b0 held\b/,
+    ok($end && $end->[3] =~ /\b2 not cached\b/ && $end->[3] =~ /\b0 held\b/,
        'the covers stage note reports failures and holds (' . ($end ? $end->[3] : 'no end') . ')');
     reset_world();
 }
@@ -1951,6 +1896,11 @@ section('4h. the warm tells the truth (1.0.18): the proxy decides, not a marker'
     my $want = 'imageproxy/https://coverartarchive.org/release/x/front-250.jpg/image_150x150_f.jpg';
     ok(T::_coverProxyKey($p) eq $want && pkey($p) eq $want,
        'the proxy key is slash-less and url-DECODED (plugin and suite agree)');
+    # And the unsized path the warm actually asks for since 1.0.34.
+    my $pu = '/imageproxy/https%3A%2F%2Fcoverartarchive.org%2Frelease%2Fx%2Ffront-250.jpg/image.jpg';
+    my $wu = 'imageproxy/https://coverartarchive.org/release/x/front-250.jpg/image.jpg';
+    ok(T::_coverProxyKey($pu) eq $wu && pkey($pu) eq $wu,
+       '...and the same for the UNSIZED path the warm requests');
 }
 
 # ==========================================================================

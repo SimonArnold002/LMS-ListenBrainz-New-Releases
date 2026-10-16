@@ -3,6 +3,19 @@
 All notable changes to **ListenBrainz Fresh Releases** are listed here.
 Versions follow `MAJOR.MINOR.PATCH`.
 
+## 1.0.37 — 2026-10-16
+
+The server no longer freezes while new cover art loads, covers are smaller and pre-loaded the way Material shows them, and Trending Tracks keeps its album ranking when ListenBrainz is busy.
+
+### Improvements
+- **No more freeze while new covers load.** On a Monday, when a new week's covers arrived, the whole server could stall for seconds at a time and Material would hang. The server's own download from the Cover Art Archive was holding everything up while archive.org answered. The plugin now downloads archive covers itself, in a way that doesn't block the server. A cover the archive fails on is tried once more; one the archive doesn't have is not.
+- **Smaller covers.** Covers are downloaded at 500 px instead of 1200 px, about a quarter of the size, and Material scales them for each screen.
+- **Pre-load cover art prepares the cover Material actually shows.** Since Material 6.4.12 a list row asks for the full cover, which the overnight pre-load wasn't preparing, so rows loaded their artwork in front of you. It now prepares that cover, so views open with artwork already cached. (The small sizes the Default skin asks for are fetched the first time they're shown.)
+- **Trending Tracks holds up when ListenBrainz is busy.** If ListenBrainz says "too many requests" while the list is being built, the plugin now waits as long as ListenBrainz asks and tries again, instead of leaving those tracks ungrouped. Tracks are still ranked by how many of the people you follow played each album. Every other list behaves as before, and the list takes no longer to build than it could already.
+
+### Fixes
+- **A small memory leak on every cover download is fixed.**
+
 ## 1.0.33 — 2026-09-30
 
 Artwork loading reworked so the Monday week rollover and browsing no longer bog the server down, plus biography and matching fixes.

@@ -448,78 +448,36 @@ sub initPlugin {
     require Plugins::ListenBrainzFreshReleases::Browse;
     require Plugins::ListenBrainzFreshReleases::API;
 
+    # THE COVER ART ARCHIVE HANDLER (1.0.34): CoverFetch downloads each cover
+    # ITSELF, at front-500 and over TLS 1.2, and hands the image proxy the file to
+    # cut to the size asked. Until 1.0.33 this handler only rewrote the url to
+    # front-1200 and the PROXY downloaded it — with no socket options, so under
+    # TLS 1.3 every cold cover froze the whole server while archive.org thought
+    # (CoverFetch's header has the measurements and the Monday rollover it hung).
+    #
+    # UNGATED, like Discography's. It used to sit behind `useLocalImageproxy` and a
+    # `getRightSize` probe; the pref is the image-proxy SELECTOR (1 local, 2 helper,
+    # or an external proxy's id), truthy on every default install, and a matched
+    # handler is consulted whatever it says. And the warm now depends on this
+    # handler: it warms the UNSIZED cover, and an unsized https request with NO
+    # handler is answered with a 301 to the source (ImageProxy::getImage), which
+    # caches nothing — so every cover would be recorded as a miss.
+    #
+    # DO NOT REINSTATE A PER-SPEC SIZE LADDER (getRightSize). It returns UNDEF above
+    # its table's ceiling, so a `|| '<smallest>'` fallback served the SMALLEST file
+    # on the BIGGEST request (measured: a _600x600_f at 38,248 B beside a _400x400_f
+    # at 72,764). One source size, cut by the proxy, has no table to get wrong.
+    require Plugins::ListenBrainzFreshReleases::CoverFetch;
     eval {
         require Slim::Web::ImageProxy;
-        if ( UNIVERSAL::can('Slim::Web::ImageProxy', 'getRightSize') ) {
-            Slim::Web::ImageProxy->registerHandler(
-                match => qr/coverartarchive\.org/,
-                func  => sub {
-                    my ($url, $spec) = @_;
-                    # ONE SOURCE URL FOR EVERY SPEC, and that is the whole point.
-                    #
-                    # Slim::Web::ImageProxy::getImage queues by the REWRITTEN SOURCE
-                    # URL ($queue{$url}), and _resizeFromFile then walks that queue
-                    # resizing EACH waiting entry to its own spec, caching each under
-                    # its own cachekey. So N concurrent requests for different specs
-                    # of one source URL cost ONE download and N local resizes.
-                    #
-                    # The old ladder mapped each spec to a DIFFERENT CAA size, so the
-                    # three specs Material asks for were three different source URLs
-                    # and could never share a download: a 2,000-release pass issued
-                    # ~6,000 upstream fetches where it needed 2,000. There is no
-                    # alternative fix — the proxy calls SimpleAsyncHTTP with
-                    # {cache=>1} but no `expires`, and SimpleHTTP::Base caches only a
-                    # response carrying Cache-Control: max-age or Expires, which
-                    # archive.org sends neither of (Last-Modified + ETag only). The
-                    # downloaded original is genuinely never cached, so CONCURRENCY
-                    # IS THE ONLY WAY TO SHARE ONE DOWNLOAD. Browse::_warmCovers
-                    # therefore launches a release's three specs in one turn.
-                    #
-                    # WHY 1200 AND NOT 500: Material's largest ask on a row is
-                    # _600x600_f (LMS_IMAGE_SZ = IS_HIGH_DPI ? 600 : 300) and CAA
-                    # offers 250 / 500 / 1200 only, so 1200 is the ONLY source that
-                    # never upscales. It is also the fewest bytes overall — one
-                    # 339 KB fetch beats the 73 KB + 339 KB pair a two-size ladder
-                    # would still pull — because the cost here is latency, not size:
-                    # 20 covers 8-way measured 5.35s at _thumb250 against 6.33s at
-                    # _thumb1200. Now-playing artwork comes from the streaming
-                    # service, never from this path, so nothing above 600 is needed.
-                    #
-                    # PROBED 2026-09-02 before this landed: the newest 24 releases on
-                    # the live feed, all three sizes each — 22 answered 200 at every
-                    # size, 2 answered 404 at every size, and NONE disagreed. IA
-                    # derives the thumbnails as one task, so asking only for 1200
-                    # cannot lose a cover that 250 would have found. (Those two 404s
-                    # are the "IA holds only the original" case; they fail on every
-                    # route and size alike.)
-                    #
-                    # DO NOT REINSTATE getRightSize HERE. Kept as a warning because
-                    # it cost a release: it returns the value of the SMALLEST key >=
-                    # the request and UNDEF when nothing is big enough, so a
-                    # `|| '<smallest>'` fallback fires on exactly the BIGGEST
-                    # requests and serves the SMALLEST file — measured live, a
-                    # _600x600_f came back 38,248 bytes against the _400x400_f beside
-                    # it at 72,764. With one source there is no table to get wrong.
-                    # $spec is deliberately unused: every spec resolves alike, and
-                    # the proxy still caches each rendition under its own path.
-                    #
-                    # ANCHORED SO IT TOLERATES THE EXTENSION, and that is not
-                    # cosmetic. `coverArtUrl` emits `/front-250.jpg` so the proxied
-                    # path — and therefore the cached rendition — is JPEG rather than
-                    # PNG (a 600px PNG measured 648,081 B against 101,100 B of JPEG,
-                    # and the PNG was larger than the 1200px source it came from).
-                    # This pattern used to be anchored straight at end-of-string, so
-                    # the moment the URL carried an extension it stopped matching and
-                    # the whole ladder silently stopped firing. The extension is
-                    # captured and put back, so an extensionless URL still behaves
-                    # exactly as it always did.
-                    $url =~ s{/front-\d+(\.\w+)?$}{'/front-1200' . ($1 // '')}e;
-                    return $url;
-                },
-            );
-            $log->info("Registered Cover Art Archive image proxy handler");
-        }
-    } if preferences('server')->get('useLocalImageproxy');
+        Slim::Web::ImageProxy->registerHandler(
+            match => qr/coverartarchive\.org/,
+            func  => \&Plugins::ListenBrainzFreshReleases::CoverFetch::handler,
+        );
+        $log->info("Registered Cover Art Archive image proxy handler");
+        1;
+    } or $log->warn("could not register the Cover Art Archive handler: $@");
+    Plugins::ListenBrainzFreshReleases::CoverFetch::init();
 
     # NB: OPMLBased ignores an icon => arg; the app/menu icon always comes from
     # install.xml <icon> (OPMLBased.pm uses _pluginDataFor('icon')). We point it
@@ -597,7 +555,10 @@ sub _cliCoverStats {
                 for my $spec (sort keys %{ $labels->{$label} }) {
                     my $c = $labels->{$label}{$spec};
                     $request->addResultLoop('specs_loop', $i, 'label', $label);
-                    $request->addResultLoop('specs_loop', $i, 'spec',  $spec);
+                    # The unsized cover (COVER_SPECS '' since 1.0.34) would
+                    # print as an empty field; name it.
+                    $request->addResultLoop('specs_loop', $i, 'spec',
+                                            length $spec ? $spec : 'unsized');
                     $request->addResultLoop('specs_loop', $i, $_, $c->{$_})
                         for qw(paths proxy miss cold memo);
                     $i++;

@@ -116,7 +116,7 @@
   <h1>ListenBrainz Fresh Releases — LMS Plugin</h1>
   <p class="tagline">A plugin for <strong>Lyrion Music Server (LMS)</strong> built around <a href="https://listenbrainz.org">ListenBrainz</a>. It browses newly released albums (a personalised feed plus the global feed), turns your ListenBrainz playlists and recommendations into playable music, and adds rich release detail pages with artist bios and one-tap streaming. <strong>No ListenBrainz API token needed</strong> — your username unlocks every personalised feature; a token only adds the <strong>Recommended</strong> list under People You Follow.</p>
   <div class="badges">
-    <span class="badge accent">v1.0.33</span>
+    <span class="badge accent">v1.0.37</span>
     <span class="badge">LMS 9.0.0+</span>
     <span class="badge">Material Skin</span>
     <span class="badge">Powered by ListenBrainz</span>
@@ -272,7 +272,7 @@
 <tr><td>Prefer Tracks from My Library</td><td><strong>On</strong></td><td>Use your own copy (by MusicBrainz ID, then artist + title) before streaming — for Playlists and Don't Stop The Music</td></tr>
 <tr><td>MusicBrainz server</td><td><em>(empty)</em></td><td>Blank = auto-detect a musicbrainz-docker mirror on the same machine (port 5000), otherwise the public API. Or enter your mirror, e.g. <code>http://your-server:5000/ws/2/</code> (a bare host is assumed to be <code>http://</code>). Cover art still comes from the public Cover Art Archive</td></tr>
 <tr><td>Genre labels</td><td><strong>Automatic</strong></td><td>Where the genre shown next to each release (and used by the Genres filter row) comes from. <strong>Automatic</strong> = a local mirror if there is one, otherwise ListenBrainz; <strong>Always use ListenBrainz</strong>; or <strong>Never look genres up</strong>. Genres the feed itself carries are always shown</td></tr>
-<tr><td>Pre-load cover art</td><td><strong>On</strong></td><td>During the daily background warm, fetch each feed's cover art at the sizes the skin will ask for, so views open with artwork already cached. Off = no background artwork traffic</td></tr>
+<tr><td>Pre-load cover art</td><td><strong>On</strong></td><td>During the daily background warm, fetch each feed's cover art as Material shows it, so views open with artwork already cached. Off = no background artwork traffic</td></tr>
 <tr><td>Write a debug log</td><td><strong>Off</strong></td><td>Records the playlist warm/match activity to <code>lbf-debug.log</code> (next to the server log) — turn on only to troubleshoot a matching/caching issue</td></tr>
 </tbody></table>
 <h3>Blocked Artists</h3>
@@ -329,6 +329,8 @@
 <li><strong>MuSpy artwork:</strong> MuSpy only tells us a release <em>group</em>, not a specific cover, so the <strong>Only Releases with Artwork</strong> filter can't screen its entries — and <em>upcoming</em> releases usually have no cover art yet, so some MuSpy rows may show a placeholder until artwork lands. This is expected.
 </li>
 <li><strong>Tracklists</strong> come from ListenBrainz for the release group, so occasionally a detail page shows the track list of another edition of the same album (a deluxe or regional version, say).
+</li>
+<li><strong>Tip, if your server isn't on Windows:</strong> turn on <strong>Settings → Advanced → Performance → Artwork resizing → Use Lyrion Music Server resizing helper to resize artwork</strong>. Every size a screen asks for is cut from a downloaded cover, and with the helper that resizing runs in a separate process instead of inside the server itself. The option isn't offered on Windows.
 </li>
 <li>Optional integrations (streaming services, MAI) are auto-detected; missing ones just hide their UI.
 </li></ul>

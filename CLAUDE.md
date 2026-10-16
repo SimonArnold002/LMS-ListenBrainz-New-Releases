@@ -3,6 +3,53 @@
 ## Project Overview
 A plugin for Lyrion Music Server (LMS) that browses ListenBrainz Fresh Releases. It provides a personalised "For You" feed and a global "All Releases" feed. Filtering is controlled via settings, and the browse menu stays intentionally simple. The current build targets LMS v9.x and has been tested with Material Skin.
 
+## NEXT SESSION — port Discography's HOLD_MAX to CoverFetch (set 2026-10-16; DELETE THIS SECTION WHEN DONE)
+
+**Simon 2026-10-16: pick up fixing this by porting from Discography, next session.** Not started; nothing
+built. If this section is still here after that work ships, or the plan changes, delete or rewrite it: a stale
+"pick up here" has misled this file twice before (see `THE "PICK UP HERE: Stage 2" INSTRUCTION`).
+
+- **The problem:** `CoverFetch::handler` holds EVERY device cover request it has to download, with no cap.
+  A browser keeps ~6 connections per host and Material's own `/jsonrpc.js` (taps, Play, the status poll)
+  shares them, so held covers queue the device's UI while the server stays fast. A failing cover is never
+  cached and nothing remembers a device-side failure, so it is held again on every draw. **Live 2026-10-16
+  (1.0.36):** `e0e5d36a` (archive.org 500) held its request 37.2 s (first attempt 33 s, the retry 7.6 s);
+  4 covers in All Releases answer 500 today. Timeouts would hold 62 s, a DNS hang ~302 s (`WATCHDOG` ×2).
+  Full record: the 1.0.34 section, `$end HOLDS $watch` (live note), and the code review of 2026-10-15
+  (finding "retry doubling how long a FAILING cover holds a device connection").
+- **What to port:** `LMS-Discography/Discography/Covers.pm` `HOLD_MAX => 2`: at most two device requests
+  held; past it the placeholder (`''`, never cached) at once, the download still made, the cover shown on the
+  next draw. Discography's ledger: `DISCOGS FIRST, AT MOST TWO HELD` (0.56.67, VERIFIED LIVE) and the
+  measurement behind it (Kind of Blue opened in 17.8 s on desktop with held covers, 0.07 s with the cap; the
+  server never stalled). Its known LOW: the page before's held requests take the new page's two slots
+  (DSC CLAUDE.md `the page before's held requests take the new page's two slots`). **Read Covers.pm's
+  handler and the DSC entries before designing; extend CoverFetch's own `%fetching`/waiters, do not add a
+  second registry.**
+- **THE TRAP — THE WARM GOES THROUGH THE SAME HANDLER.** `Browse::_coverLaunch` fetches each cover through
+  the server's own image proxy over 127.0.0.1, so its requests reach `CoverFetch::handler` exactly like a
+  device's. Answered `''` by a cap, the warm finds no proxy entry (`_coverProxyWarm`) and calls
+  `_coverNoteMiss`: `lbf:imgmiss:` holds that cover cold for a DAY. The cap must apply to DEVICE requests
+  only, and the handler gets no client (`($url, $spec, $cb)`), so how it tells the warm's ask apart is the
+  first design question. Discography does not have this problem: its background downloads are its own queue,
+  not proxy requests.
+- **Second design question:** where a download answered past the cap lands. CoverFetch hands the proxy a
+  `file:` url and keeps the file `FILE_TTL` 120 s; a request answered `''` makes no proxy entry, so a draw
+  after 120 s downloads again. Check how Discography's next draw finds the cover.
+- **Carriers to audit before and after:** `CoverFetch::handler` and `%fetching` (do joined waiters count
+  toward the cap? Discography's do), `_download`/`$end`/retry, `_heldFile`/`FILE_TTL`, the Plugin.pm
+  registration, `Browse::_coverLaunch`/`_coverProxyWarm`/`_coverNoteMiss`/`lbf:imgmiss:`, the warm's
+  concurrency, `coverstats`, `t_coverfetch.pl` and `t_coverwarm.pl`.
+- **Not chosen (2026-10-16):** a device-side failure memo, and dropping the retry (it rescued 1 of 6 retried
+  covers in the last ~23 h of log: `57d27fc9`, now cached at 500×500).
+- **Also still owed (1.0.36 + 1.0.37, installed):** the Reset-In live check, now including a second refusal
+  waiting the stated reset, not double (Current Version).
+- **Read before designing: the code review of 2026-10-16, findings 2-6** (the `CODE REVIEW 2026-10-16` bullet
+  in `getRecordingMetadata HAS NO 429 BACK-OFF`). All touch this code and none is decided: the warm's 30 s
+  loopback timeout against CoverFetch's ~62 s download, `_heldFile` not extending a file's life, the option
+  of the warm writing straight into the proxy cache, as Discography's `_warm` does, which would take the warm
+  off the handler and so remove the trap above, a cold size cut from the cached unsized cover, and the dead
+  per-group code in `_coverLaunch`.
+
 ## Cache priority refactor — working tree, 2026-09-08
 
 Current user direction: artwork and core cached data first; **only Last.fm** genre
@@ -304,7 +351,427 @@ cover re-queue five times in 6s — the loop this fix removes. Limit of that cap
 the warm/resolve timeline only, not per-walk render timings. The 08:15 iPhone episode predates
 debug and is not captured.
 
+## Cover downloads over TLS 1.2, unsized warm, front-500 — BUILT 1.0.34, 2026-10-14 (INSTALLED + VERIFIED LIVE 2026-10-14; COMMITTED to dev 2026-10-15, NOT pushed, NOT reviewed)
+
+**The Monday hang, diagnosed (2026-10-12 rollover, worked out 2026-10-14).** Hundreds of new-week covers
+were cold, and Material 6.4.12 asks a plugin row for the UNSIZED cover (`…/image.jpg`, its 6.4.11 sizing
+fix reverted), which LBF did not warm. So each row on screen sent the image proxy a cold archive.org
+fetch, and the proxy's own fetch (`SimpleAsyncHTTP`, no socket options) reads through `Net::HTTPS::NB`,
+which blocks the whole server under TLS 1.3 while archive.org thinks (Discography §A3
+`THE FREEZE IS TLS 1.3`). Material hung.
+
+**What 1.0.34 does. Three parts, each Simon's call:**
+1. **`CoverFetch.pm` (new): LBF downloads archive covers itself, over TLS 1.2.** Ported from
+   Discography's `Covers.pm` (the download half only; verified live there in 0.56.44). The proxy calls
+   `CoverFetch::handler` for a coverartarchive.org url it does not hold. The handler:
+   - holds the request (LMS 9.0+);
+   - downloads the cover with `options => { SSL_version => 'TLSv1_2' }` (applied to every redirect hop);
+   - keeps it as `<cachedir>/ListenBrainzFreshReleasesCovers/<md5>.jpg` for `FILE_TTL` (120 s);
+   - hands the proxy a `file:` url. The proxy cuts it to the size asked and caches the result.
+
+   Several requests for one cover (devices, the warm) join ONE download. A failure is retried once,
+   `RETRY_GAP` (2 s) later, except a 404. `WATCHDOG` is 150 s. A 200 that is not an image counts as a
+   failure. Every waiter is answered exactly once. Simon: *"i agree witht TLS 1.2 downloader from DSC"*.
+2. **Source size front-500** (`CoverFetch::SOURCE_SIZE`). Simon: *"why do we need 1200px 500 will
+   suffice and take up less space, I already said previously happy to let material to then resize and
+   this is a smaller download to start with"*. This reverses the 2026-09-23 front-1200 decline (the
+   `front-1200 vs front-500` row in the table below). That decline's reason, that no time is saved,
+   still holds. What changed is that the unsized cover is now what a device downloads and what the
+   proxy stores: 75.8 KB against 284.9 KB mean.
+3. **The warm asks for the unsized cover only** (`COVER_SPECS => ['']`). Measured 2026-10-14, no client
+   asks for 150/300/600:
+   - Material 6.4.12 asks for the unsized cover;
+   - the Default skin asks for `_50x50_o` / `_100x100_o` (no extension);
+   - Classic shows no row covers.
+
+   Simon: *"if material doesnt use it then not much point does classic skins"*, then *"yes go ahead"*.
+
+**The registration is UNGATED.** It used to sit behind `useLocalImageproxy` and a `getRightSize` probe.
+The warm needs the handler: without one, an unsized https request is answered with a 301 to the source
+and nothing is cached, so every cover would be recorded as a miss. On a pre-9.0 LMS (no callback), the
+handler returns the source url and the proxy fetches it itself, as before.
+
+**Deliberately NOT ported from Discography:** its queue, page order and 05:00 run (LBF's warm decides
+what is fetched and when), its Discogs step, and `HOLD_MAX`. The proxy already held a device request for
+the whole of its own fetch, so holding it for the download changes nothing in connection use.
+
+**Unchanged:** the loopback warm (`_coverLaunch`). It still has a 30 s timeout, asks the proxy first,
+holds a miss for 1 day (`lbf:imgmiss:`), and runs 8 releases wide when idle and 2 while browsing. A
+cover slower than 30 s is recorded as a miss, but it still lands in the proxy when its download finishes.
+
+**Stated costs and residuals:**
+- **The first warm after install fetches every in-window cover unsized** (~2,000 at idle width). The
+  unsized renditions were never warmed before.
+- **LBF's OTHER HTTPS calls are still TLS 1.3**: ListenBrainz, MusicBrainz, the community API, Last.fm
+  and Diag's CAA probe. This is the exposure Discography closed for its own requests in 0.56.83. Not in
+  scope; a possible follow-up.
+- **No handler clash with Discography.** LMS keeps one handler per pattern, and Discography has not
+  registered `coverartarchive.org` since 0.56.44.
+
+**Tests:**
+- New `tools/t_coverfetch.pl`, 77 assertions. It loads the real `CoverFetch.pm` against stub LMS
+  modules, fake HTTP and fake timers. Anti-tested with 16 mutants, each failing named assertions. Each
+  section reports a die as a FAIL, so a mutant that lets a waiter's die escape cannot read as a pass.
+- `t_coverwarm.pl` rewritten deliberately, 226 assertions. Section 1 is now the wiring plus `sourceUrl`
+  lifted from `CoverFetch.pm` (`LBF_COVERFETCH`). Sections 2-4b expect one request per release.
+  Anti-tested with 5 mutants: re-gated, sourceUrl anchored, front-1200, no `.jpg`, three sizes restored.
+- `t_loads.pl` now loads `CoverFetch` (22).
+- All 40 suites exit 0, and `singleflight_sync_check` exits 0.
+- `matcher_sync_check` still exits 1, for the known `_albumMatches` drift: PFR lacks 1.0.33's
+  slash guard.
+- `bench_walk.pl` still exits 255, on its missing `lastfmConfigured` stub (since 0.9.213).
+
+**Build:** 1.0.34, `repo.xml <sha>` `d5e4c8b669188caaeb977c14a20ce8965cfdf002`, 57 entries, 756,350 bytes.
+The unzipped archive diffs identical to the tree, and `t_loads`, `t_coverfetch` and `t_coverwarm` pass
+against the extracted copy. `DEV_BUILD` 0, `RESET_CACHE_ON_BUILD` 0: caches preserved. `README.html` is
+regenerated (version badge only).
+
+**Process slip, stated:** several comment-only `Browse.pm` edits were made with a scripted exact-match
+replace (each match count asserted), against this repo's "Edit tool for a .pm" rule. The non-comment
+diff of `Browse.pm` is exactly the `COVER_SPECS` constant and two inline comments.
+
+**LIVE CHECK after install:**
+- `plugin_version` reads 1.0.34 (`lbf cachestats`).
+- The log shows `Registered Cover Art Archive image proxy handler`.
+- While a cold week of covers loads in Material, a `version` ping every 50 ms stays under ~0.2 s.
+  It used to stall for seconds.
+- `lbf coverstats` reports spec `unsized`.
+- `<cachedir>/ListenBrainzFreshReleasesCovers` empties itself within ~2 minutes of a burst.
+
+**LIVE CHECK RESULTS, 2026-10-14 18:13–18:23 (installed 18:12; read-only, over HTTP, no play test).**
+- `plugin_version` 1.0.34; the log has `Build changed (1.0.33 -> 1.0.34)`.
+- **The registration line is not in the log, and it cannot be:** it is INFO, and the plugin logs at WARN.
+  The handler is proved working instead. Every unsized archive cover answered 200 with an image, where an
+  unregistered proxy answers 301. A sized request (`_100x100_o`) took a real ~2.4 s download and came back
+  100x100.
+- **Freeze: GONE, with a sub-second residual.** 59 real archive downloads (Default skin spec
+  `_100x100_o`, which the old warm never cached), 6 in flight like a browser:
+  - 334 pings, median 0.032 s, none failed, none over 1 s;
+  - 9 pings were 0.2–0.49 s, and the worst was 0.49 s (baseline 0.040 s);
+  - before 1.0.34, 13 covers 6-parallel gave a worst ping of 11.3 s.
+  The check's own target ("under ~0.2 s") is missed by those 9 pings. **Cause of the residual UNKNOWN:**
+  the stalls do not line up with download starts more than with ends. DSC's own verified run also had
+  0.22 s.
+- **The 05:00/look warm, live:** after a week view was browsed it downloaded ~88 cold covers in ~50 s.
+  Pings stayed under 1 s, worst 0.78 s, 25 of 959 over 0.2 s. (`coverstats` was sampled every 10 s
+  during it; that is harmless, see the next item.)
+- ~~`lbf coverstats` ITSELF STALLS THE SERVER~~ — **WRONG, measured 2026-10-14 18:30** (DISPROVEN table
+  below, `coverstats DOES NOT STALL`). Four calls on a quiet server: 0.13–0.14 s each, own walk 0.10 s,
+  870 reads, no ping over 0.07 s. The 2.26 s call was not a first call and landed at the end of the
+  catch-up warm; that one stall is UNEXPLAINED.
+- `lbf coverstats` reports spec `unsized` for all four labels (all releases 755 paths, for you 16,
+  trending month 49, trending year 50).
+- **Failure path, live:** archive.org itself answered HTTP 500 (170 bytes) for FuzzyToyShip `e0e5d36a`
+  at both sizes. The proxy answered in 13.7 s: two attempts, then a 16.7 KB placeholder PNG. No ping
+  went over 0.07 s while it happened. The failure was not cached: a re-ask 2 minutes later downloaded
+  the real 500x500 cover (21.5 s).
+- **front-500, live:** a new download is exactly CAA's front-500 file (9a484a48: 128,423 bytes).
+- **Old renditions from before 1.0.34 are still cached.** 57 of the first 60 unsized asks were cache
+  hits, at front-1200 sizes (551211e4: 345,766 bytes = CAA front-1200). They stay until the proxy cache
+  ages them out. Harmless.
+- **File hand-off and cleanup, by timing (the folder itself is not visible over HTTP):** two covers the
+  warm had downloaded ~5 minutes earlier were asked for `_100x100_o`. Both re-downloaded (2.2 s, 1.5 s),
+  so the old file was gone. `_50x50_o` straight after answered in 0.044 s from the file just saved.
+  `_heldFile` tests only that the file exists, so this proves the `FILE_TTL` unlink ran.
+- **Log since the install:** no CoverFetch warning (`could not keep a cover`,
+  `could not be answered`) and no image-proxy error. Seen in passing, NOT on the cover path: five
+  `Recording metadata chunk failed: 429 TOO MANY REQUESTS` (API.pm:2275) at 18:15:54. **Investigated
+  2026-10-14, a REAL GAP; the shared-function fix was reverted 2026-10-15, a CALLER-SCOPED fix is BUILT as 1.0.35 the same day:** see `getRecordingMetadata HAS NO 429 BACK-OFF` below. Also:
+  `network.asyncdns` is at debug on the rig, left on from an earlier investigation.
+- **`$end HOLDS $watch` — code review 2026-10-15, FIXED, BUILT as 1.0.36 (not installed).** `_download`'s `$end`
+  closed over `$watch` (the EV::Timer) and the timer's callback closed over `$end`. `killSpecific` clears
+  only LMS's own `$w` (EV_KILL), not ours, so every download leaked `$end`, the timer and the `$job`.
+  Fix: `undef $watch` inside `$end` after the kill, on every exit. Safe on the watchdog path: EV holds a
+  watcher through its own callback (LMS's `_makeTimer` does `undef $w` inside its callback the same way).
+  `t_coverfetch.pl` §6g (85 checks): a weak reference to each watchdog must be gone once LMS would have
+  dropped the request and swept the timer, for an answer, two failures, and two silences. Anti-test:
+  without the `undef`, 3 red (1, 2, 2 watchdogs still held). **Discography `Covers.pm` `_download` has the
+  identical cycle** (ported from it): not touched, its own repo.
+  **LIVE on 1.0.36, 2026-10-16 (both exits of `$end`):** six W/C 12 October covers asked at `image_77x77_o`
+  (a size nothing caches), two at a time. 5 downloaded cold, 200 `image/jpeg` 77×77 in 2.0–2.5 s.
+  `e0e5d36a` (archive.org's known 500): `500; once more` at +33 s, `not fetched: 500` 7.6 s later, PNG
+  placeholder at 37.2 s. **A device connection held 37 s by one failing cover**, live data for the OPEN
+  retry-hold finding (first attempt 33 s). During the warm: 404s answered without a retry, 500s retried once.
+  No CoverFetch warning or timer error. `coverstats`: 827 of 833 cached, the 6 misses are those 404/500 covers.
+
+**`getRecordingMetadata HAS NO 429 BACK-OFF` — found 2026-10-14. A fix on the SHARED function was built and
+REVERTED 2026-10-15 at Simon's call; a fix SCOPED TO THE WEEKLY TRACKS CALLER is 1.0.35, committed to dev
+(e0e4054), not pushed, INSTALLED + VERIFIED LIVE 2026-10-15 (last bullet).**
+- **What:** `API::getRecordingMetadata` is the one ListenBrainz caller left off the shared deadline. It
+  never checks `_lbWait()` before a chunk, and on a 429 it logs and moves straight on to the next chunk:
+  no `_lbNoteLimit`, no retry. `getReleaseGroupMetadata` (0.9.165), `_getUserStats` (0.9.176) and
+  `_fetchLbTracklist` were wired to it one by one; this one never was. Nothing in the ledger decided that.
+- **The writer, live:** the catch-up warm 3 minutes after the 1.0.34 install (tick 18:15:45). Its
+  ListenBrainz stages (both feeds, 4 playlists, genres for 606 release groups) ran in the first 7 s.
+  `trending_tracks` started at 18:15:52, and its recording map (`Browse.pm`, `getRecordingMetadata(\@mbids,
+  $afterMap)`, capped at `TREND_MAP_CAP` 250 = 5 chunks of 50) got five 429s in 0.6 s, 18:15:54.9–55.6.
+  The window was already spent.
+- **What it costs:** an unmapped recording has no release group, so `_buildTrendingCandidates` buckets
+  it as an album of its own. Weekly Tracks normally ranks by ALBUM breadth (followers who played any
+  track of it) and keeps one track per album; for those recordings it ranks by track breadth alone and
+  can show two tracks of one album. `$fillMeta` asks again for the ≤80 chosen candidates, through the
+  same unguarded call. The list is cached `TREND_RESOLVED_TTL` (2 days) whatever the map lost. A failed
+  chunk writes nothing, so the next build asks again. NOT observed on the list itself: inferred from
+  the code.
+- **SUPERSEDED, the next two bullets are the 2026-10-14 proposal: it was built on the shared function and
+  REVERTED.** The shipped fix (1.0.35, last bullet) covers ONLY the Weekly Tracks lookup and never calls
+  `_lbNoteLimit`. Neither difference is a gap.
+- **Same call, other users:** `_enrichYears` (Created-for-You playlists, the follow list) and DSTM's
+  recommended pool. One fix covers all of them.
+- **Fix, if wanted:** copy `getReleaseGroupMetadata`'s loop (`API.pm`, the `$next` with `$attempt`):
+  wait out `_lbWait()` before each chunk, and on `_lbIsRateLimited` call `_lbNoteLimit` and retry the
+  same chunk up to `LB_RETRY_MAX`. No new requests: the refused chunk is sent again after ListenBrainz's
+  stated reset. Added time only when ListenBrainz has refused, in a background build. Test: a sibling of
+  `t_statsratelimit.pl`.
+- **Simon 2026-10-14: ListenBrainz has issues in this area at the moment, so it may not be us.**
+  Measured the same evening: `/1/metadata/recording` still states `X-RateLimit-Limit: 30` per ~10 s
+  window, answering in 0.13–0.15 s. So these 429s are the budget being enforced, not the endpoint
+  failing (that would be 5xx or timeouts, and the log has none). The budget is per IP, so other
+  plugins on the server calling ListenBrainz (Discography) spend it too. ListenBrainz's own data
+  problems (recordings missing a release group or year) would arrive as EMPTY answers, not 429s.
+  Whatever filled the window, dropping a refused chunk without waiting is still this code's
+  behaviour. Left unbuilt pending Simon's call.
+- **The stats call cannot replace the map (measured 2026-10-14):** a `stats/user/<u>/recordings` row
+  carries `recording_mbid`, `release_mbid`, `release_name`, artist and cover ids, but NO
+  `release_group_mbid` and NO year. Possible smaller change, not built: when the map has nothing for a
+  recording, bucket by `release_name` (already in the row) instead of the per-track `t:` key, so a
+  failed lookup loses only edition merging and the year, not the album grouping.
+- **CORRECTION to "What it costs", measured 2026-10-15:** the list on the rig is the one built at
+  18:15 on 10-14, when all five map chunks were refused (the 05:16 warm read `trending_tracks
+  cache-hit`). Read over JSON-RPC (Dining Room, read-only): 50 tracks, **0 albums with two tracks,
+  0 artists with two tracks.** "Can show two tracks of one album" does not happen in practice:
+  `_buildTrendingCandidates` orders ONE track per artist first (`@uniq`, then `@rest`), so a second
+  track of an album only appears when fewer than 50 distinct artists resolve. **The real cost is the
+  RANKING**: an album several followers played through different tracks scores as several
+  one-follower tracks, so album breadth collapses to track breadth. Years were present (the 80-mbid
+  `$fillMeta` call was not refused). The `release_name` bucketing idea above stays unbuilt.
+- **A FIX WAS BUILT 2026-10-15 AND REVERTED THE SAME DAY — Simon's call. The gap stays logged as found,
+  not scheduled.** What was built: `getRecordingMetadata` itself put on the shared deadline (wait on
+  `_lbWait`, retry a 429'd chunk up to `LB_RETRY_MAX`). **Why it was wrong:** that function is SHARED.
+  The refusals were only ever seen on the Weekly Tracks album lookup, but the change made the playlist
+  years, the follow list and DSTM's Recommended pool start waiting too, paths that had always worked
+  (they never waited; a refused chunk only meant a missing year). Their wait then sat inside the
+  playlist/follow building flag's `BUILDING_MAX` (180 s) ahead of the 150 s resolve, so the flag could
+  expire mid-build and a second opener start a duplicate resolve. That was first filed as a "residual",
+  then patched with a `max_wait` cap: a second fix for a problem the first one made. Simon: *"why are
+  you changing behaviour thats always worked"*, then chose **Revert it all** over "back-off on the
+  Weekly Tracks lookup only".
+  - **If this is ever reopened:** scope it to the Weekly Tracks lookup (`_resolveTrending`'s map and
+    `$fillMeta`) and leave every other caller of `getRecordingMetadata` behaving as before. The
+    measurement it was reverted on: no visible damage on the Weekly Tracks list (bullet above).
+  - Also found while building it, not fixed: the chunk driver is `my $next; $next = sub { … $next->() }`,
+    the self-capturing closure 0.9.95 removed elsewhere (one small leak per call).
+  - Field log signature of the build that was tried, for comparison: `Recording metadata rate-limited
+    — backing off` would replace `Recording metadata chunk failed: 429 TOO MANY REQUESTS`.
+- **SECOND FIX, SCOPED TO THE CALLER — BUILT as 1.0.35 2026-10-15 (zip sha d9091b2d), committed to dev
+  (e0e4054), NOT pushed, INSTALLED + VERIFIED LIVE 2026-10-15 (sub-bullet at the end).** Simon: *"fix the caller so it follows the back off correctly. We cannot change other
+  behavouir and it must still maintain the same ebuild and caching priorites we have for the plugin. Check
+  this doesnt hit other callers or carries I dont want trade offs"*.
+  - **What:** `getRecordingMetadata(..., wait_until => EPOCH)` is OPT-IN. Only `_resolveTrending`'s map and
+    `$fillMeta` pass it, with `$mapBy = time() + FANOUT_DEADLINE`, taken just before `_fanFollowers` arms its
+    own watchdog for that same moment. With the window: wait out `_lbWait()` before a chunk; on a 429 send the
+    SAME chunk again after the stated reset, up to `LB_RETRY_MAX`, with the other callers' spacing. A wait
+    that would end past the window is not taken: the chunk is then sent, or dropped, exactly as in 1.0.34.
+  - **Other callers: unchanged.** `_enrichYears` (playlist open, playlist warm, follow resolve) and DSTM's
+    Recommended pool pass no window, and the no-window path runs the same statements as 1.0.34 (the new
+    branches sit behind `defined $until`). The self-capturing `$next` closure above is LEFT AS IT IS,
+    deliberately, so their code path does not move.
+  - **The shared deadline is READ, never WRITTEN — a deliberate exception to "back off together", NOT A
+    FINDING.** `_lbResetIn` is `_lbNoteLimit`'s arithmetic without the write (pinned equal for 21 inputs; since the code review of
+    2026-10-16 equal on the FLOOR and on the header PARSE at attempt 1, a stated reset is no longer grown by
+    the attempt);
+    `_lbNoteLimit` and `_lbWait` are byte-identical to 1.0.34. Writing it would make the genre fill (whose
+    warm can run beside this build), the follower stats and the album tracklist wait on a refusal only this
+    lookup met. Do not "fix" this lookup to write the deadline. The API.pm rate-limit header says so too.
+  - **Time: the longest build is unchanged.** Every wait ends by the fan-out's own deadline, so no build can
+    run longer than one whose fan-out used its full 30 s already could. The `trending:tracks` building flag
+    (`BUILDING_MAX` 180), the 150 s resolve, the warm chain behind it (Trending Albums This Month, then This
+    Year) and the Last.fm release that waits on it see nothing new. Time is added only when ListenBrainz
+    has refused, and only up to what is left of the 30 s: in the 2026-10-14 case one stated reset (≤ ~10 s)
+    on a background build (the building row is already on screen; the warm has no watcher). A fan-out that
+    used its whole 30 s leaves no window, and the lookup behaves exactly as in 1.0.34.
+  - **Caching: unchanged.** `TREND_RESOLVED_TTL`, the resolved-list key and the building/stale rules are
+    untouched. The recording store gets the rows a healthy build always wrote; a refusal is never written.
+  - **Requests:** the 2026-10-14 case goes from 5 refused and lost to 1 refused + 5 answered. At most
+    `LB_RETRY_MAX` sends per chunk, and only inside the window.
+  - **Tests:** `tools/t_recmetabackoff.pl`, 140 checks. It runs the real `API.pm` on fake HTTP, timers and
+    clock; §11 lifts the real `_resolveTrending`, `_fanFollowers` and `_activeFollowers` and runs whole
+    builds: healthy, the 10-14 case, ListenBrainz refusing everything, a slow fan-out, and a fan-out cut by
+    its deadline. **Anti-test, 17 mutants, all red in their own sections:**
+    - window ignores the deadline §4 | writes the deadline §5 | retry not bounded §6 §11
+    - deadline wait not bounded §6 | no-window callers retry §2 | no-window callers wait §2
+    - unbounded retry §7 | attempt not carried §7 | retry any error §8 | chunk not re-queued §3 §11b
+    - `_lbResetIn` drifts §10 | map without window §11 §12 | `$fillMeta` without window §11c §12
+    - window wider than the fan-out §11 | `_enrichYears` passes a window §12
+    - the 1.0.34 `API.pm`: 20 red | the 1.0.34 `Browse.pm`: 6 red
+    Every other suite gives the same result as on the 1.0.34 tree.
+  - **What to look for in a log:** with the plugin category at INFO or DEBUG, a Weekly Tracks build that
+    meets a spent window logs `Recording metadata rate-limited — backing off Xs (attempt N)` instead of
+    `Recording metadata chunk failed: 429`. `trending timing: mapped N recordings in Xms` shows the time it
+    cost. The warning still appears when the window has no room left; that is by design.
+  - **VERIFIED LIVE 2026-10-15** (`warmstats` `plugin_version` 1.0.35). The Weekly Tracks Refresh row was fired
+    over JSON-RPC (Dining Room, browse only, no playback) at 22:32:45. The catch-up warm 180 s after the
+    restart ran beside it: the 10-14 overlap again, unplanned. Log at DEBUG:
+    - 22:32:52.27 stats fan-out done (13 followers, re-fetched since the caches had expired, 4.2 s).
+      52.32 `RG metadata rate-limited — backing off 2.0s`: the genre warm's own back-off, unchanged.
+    - 52.417 `Recording metadata rate-limited — backing off 2.0s (attempt 1)`: the Weekly Tracks map, the only
+      caller with a window; its next request cannot go out before the 2 s timer.
+    - 52.435 `Recording metadata chunk failed: 429`: the warm's playlist year lookup (`_enrichYears`, no
+      window). It dropped the chunk and moved on as it always has; that playlist logged `resolved … 50/50`
+      21 ms later. **The other callers are unchanged, seen live.**
+    - No other `chunk failed` in the build, so every map chunk came back. `mapped 250 recordings in 4663ms`
+      includes the 2 s wait. `candidate metadata fill (14)`, where the 10-14 build (map refused) needed ~80.
+      Build total 17.96 s (resolve 5.0 s), far inside `BUILDING_MAX`.
+    - The new list: 50 tracks, no artist or album twice, a year on all 50 (the 10-14 list scored the same on
+      those counts). 36 of the 50 tracks are in both lists: a day of new listens, not attributable to the fix.
+  - **THE PLAYLIST REFUSAL IN THAT RUN, measured 2026-10-15 (Simon asked whether playlists need the same
+    back-off). Logged, NOT built.**
+    - **What spent the window:** ~37 ListenBrainz requests in the 4.7 s before 22:32:52.4, counted from
+      `network.asyncdns` (one resolve line per request; still at DEBUG on the rig). About 27 were the Weekly
+      Tracks rebuild: the following list, a last-listen check per follower (13) and weekly stats per follower
+      (13). The rest came from the catch-up warm: two feeds, the playlist listing and the genre fill.
+    - **The overlap was the TEST.** A forced Weekly rebuild landed on the warm's playlist stage. A warm on its
+      own runs the follower builds AFTER the playlists (chained off the queue draining). The 05:16 warm that
+      day logged no refusal at all, and the whole log (01:04 to 22:33) holds only this run's three lines.
+    - **Cost: none visible.** All four playlists show a year on every track (50/50, 48/48, 49/49, 50/50),
+      including `8cf875a2`, whose request was refused. A dated row older than `RECMETA_AGE` (30 days) is
+      asked for again, and the stored row is served when that fails. The playlist dates from W/C 14
+      September.
+    - **When it COULD cost:** brand-new tracks with no stored year, whose request lands in a spent window. The
+      playlist is then cached complete without those years and the warm skips it until it changes. The
+      writers that could spend the window during the playlist stage: the genre fill (started at the top of
+      `warmCache`), or a view or manual rebuild like this one. Not observed. The follow list (`_resolveFollow`)
+      and DSTM have the same shape.
+    - **Simon 2026-10-15: "that part of LB is pretty much broken at the moment, they have said as much until
+      they update their infrastructure".** It matches the rig: the newest Created for You playlists are W/C 14
+      September and W/C 24 August, so no new tracks are arriving to need a year. Revisit only when ListenBrainz
+      generates playlists again AND a warm logs a refused playlist year lookup with years missing on screen.
+  - **CODE REVIEW 2026-10-15 (origin/dev..HEAD, 1.0.34 + 1.0.35): THE STATED RESET WAS NEVER READ. FIXED,
+    BUILT as 1.0.36 2026-10-15 (sha 0232dff6), NOT installed.** `_lbResetIn` was handed the error callback's FIRST argument, the SimpleAsyncHTTP
+    object. LMS 9.1 `SimpleAsyncHTTP::onError` calls `ecb->($self, $error, $http->response)` and sets
+    `->code`/`->headers` only in `onBody`, so the header read always failed and every wait was the floor (2 s,
+    then 4 s). The live check above logged exactly that, `backing off 2.0s`: the chunk came back because that
+    window happened to roll inside 2 s, so "VERIFIED LIVE" proved the retry, not the reset. The suite's stub
+    had put the header on the first argument too, so §3/§7 passed. Same mistake as Discography §A3's
+    `_netIsRateLimited` (fixed there 2026-09-24).
+    - **Fix (tree):** the Weekly Tracks error callback takes `($resp, undef, $res)` and passes `$res` to
+      `_lbResetIn`; nothing else in the callback moved. The wait is now the stated reset (≤ ~10 s, × the
+      attempt until the code review of 2026-10-16, which stopped a stated reset growing: the `CODE REVIEW
+      2026-10-16` bullet below), still only inside `$mapBy`, so the longest build is unchanged; the deadline is still never
+      written.
+    - **Scope: Weekly Tracks only, Simon 2026-10-15.** `_lbNoteLimit` has the same wrong-argument read and
+      KEEPS it: see §A2 `_lbNoteLimit TAKES THE FLOOR, BY DECISION`.
+    - **Suite:** the stub now calls back as LMS does (the error string is the status line, `->code` and
+      `->headers` empty on `$self`, a real `HTTP::Response` third; a timeout passes undef). New §13 pins the
+      three shared callers (genre fill, follower stats, album tracklist) at 2 s then 4 s on a 429 stating 7 s,
+      with a control that the same 429 gives the Weekly Tracks lookup 7 s. 166 checks. **Anti-test:** the
+      1.0.35 read (`$resp`) 12 red (§3, §6, §7, §11b, §13 control); each shared caller made to read the
+      header, 3 red in its own §13 block. Every other suite identical to HEAD.
+    - **Live check owed:** a Weekly Tracks build meeting a spent window logs `Recording metadata rate-limited
+      — backing off Xs (attempt 1)` with X the stated reset, not 2.0.
+    - **LIVE 2026-10-16 00:02–00:06, 1.0.36 INSTALLED (`plugin_version` 1.0.36, restart 23:59:35), log at DEBUG
+      for the test, restored to WARN.** The Weekly Refresh row (`item_id:7.0`, then `7`; Dining Room, browse
+      only) fired at 00:02:32, 3 s before the catch-up warm's tick, as on 10-15. **NO REFUSAL, so the
+      back-off path did NOT run and the Reset-In check is STILL OWED.** Why: `following 13 in 0ms`, `stats
+      fan-out in 1ms`, both cached (`FOLLOWING_TTL` 12 h, `STATS_TTL` 24 h, filled 22:32 on 10-15). The
+      Refresh row clears only the resolved list, so the ~26 follower requests that spent the 10-15 window
+      were never sent. Build healthy: map 250 in 3.9 s, 50 tracks, total 10.2 s. **To reproduce:** a Refresh
+      after the stats cache has expired (24 h after its last fill) sends them again by itself.
+    - **Found in passing, OPEN, no decision:** `Browse.pm` `_resolveTrending`'s comment *"force => 1 (manual
+      Refresh) bypasses the following/stats read caches"* is wrong. `resolveTrending` (the view, so the Refresh
+      row) always passes 0; only `_warmTrending` passes `$force`. Seen live above.
+    - **Also fixed in that round:** the CoverFetch watchdog cycle (1.0.34 section, `$end HOLDS $watch`).
+      **SCHEDULED (Simon 2026-10-16, port Discography's HOLD_MAX next session; §B `COVERFETCH HOLDS EVERY
+      DEVICE REQUEST` and the NEXT SESSION section at the top):** retry doubling how long a FAILING cover
+      holds a device connection (HOLD_MAX not ported). **Raised, OPEN, no decision:** CoverFetch hand-rolling
+      SingleFlight's guard; the `file:` hand-off bypassing an
+      external image proxy (no writer in the fleet); `^image/` stricter than the proxy's own fetch (no
+      writer); the pre-9.0 no-callback branch is unreachable (`minVersion` 9.0.0).
+  - **CODE REVIEW 2026-10-16 (`origin/dev..HEAD` = 17b5951, e0e4054, e971b29, plus the uncommitted 1.0.36
+    tree). Seven findings; Simon chose "fix 1 & 7" the same day. Finding 1 FIXED, BUILT as 1.0.37 (sha
+    49a4d286), committed to dev as f2e0e33, INSTALLED 2026-10-16 12:17, install VERIFIED LIVE, the Reset-In
+    path not yet run live (no refusal); then reviewed on its own, see the second review below.** The fix code
+    below is new and open to review; this entry closes the defects as described, it suppresses nothing.
+    1. **`_lbResetIn` GREW A STATED RESET BY THE ATTEMPT — FIXED.** Introduced by 1.0.36's own fix: once the
+       header was read, the × attempt growth meant for the floor applied to the server's exact reset, so a
+       second 429 stating 9 s waited 18 s, could end past `$mapBy`, and the chunk was dropped where the real
+       9 s had room. The stated reset is the seconds until ListenBrainz's window rolls, so a second refusal
+       states the fresh window's reset itself. Now a stated reset is taken as it is on every attempt (still
+       capped at `LB_BACKOFF_CAP`); only the floor grows (2 s, then 4 s). **`_lbNoteLimit` is untouched
+       (comment only) and §A2 `_lbNoteLimit TAKES THE FLOOR, BY DECISION` stands.** Suite
+       `t_recmetabackoff.pl` 166 → **179**: §6(b) the second refusal states 7 s (4 + 7 > 10); new §6(e), the
+       review case (4 s then 4 s fits a 10 s window: taken); §7 runs a stated reset (4, 4) and the floor
+       (2, 4); §10 pins the floor equal to `_lbNoteLimit`, a stated reset unchanged across attempts and
+       capped, and a control that `_lbNoteLimit` still grows what it reads. Before the suite was touched, the
+       fix turned exactly §6(b), §7 and §10 red (9) and nothing else. **Anti-test, 4 mutants, each red only
+       in its own checks:** the 1.0.36 arithmetic 11 (§6(e) reproduces the dropped chunk: 0 of 10 answered),
+       the floor not grown 8, the cap removed 3, `_lbNoteLimit` "aligned" to the new rule 1 (the control).
+       All 40 suites exit 0; `singleflight_sync_check` 0. **The Reset-In live check still owed now covers a
+       second refusal too**, on a build that carries this.
+    2. **The warm's 30 s loopback timeout is shorter than CoverFetch's own download — Raised, OPEN, no
+       decision.** `_coverLaunch` gives up at 30 s; CoverFetch runs 30 s + `RETRY_GAP` 2 s + 30 s (≈ 302 s on
+       an async-DNS hang, `WATCHDOG` × 2). The slot is freed and the next cover starts while the old download
+       runs on, so `COVER_CONCURRENCY_IDLE`/`_BROWSING` do not bound downloads while archive.org is slow, which
+       the comment above them claims. Before 1.0.34 the proxy's own fetch also timed out at 30 s and ended
+       with the loopback. Remedy proposed, UNTESTED: a loopback timeout above CoverFetch's worst case
+       (~65 s), which also stops a 500-then-success cover being held a day; cost, two failing covers can hold
+       both browsing slots ~a minute. Touches the HOLD_MAX carriers.
+    3. **`_heldFile` hands out a file without extending its life — Raised, OPEN, no decision.** LMS 9.1
+       hands the PATH to the resizing daemon (gdresized, `useLocalImageproxy` 2, the non-Windows default),
+       which reads it later, and falls back to an in-process resize after `SOCKET_TIMEOUT` 15 s
+       (`Slim::Utils::ImageResizer`). A hand-off just before the `FILE_TTL` unlink can find the file gone:
+       `Artwork resize ... failed`, the placeholder for that cover once, a re-download on the next draw.
+       Narrow window. Remedy proposed, UNTESTED: push the unlink back each time the file is handed out.
+    4-6. **Design input for the HOLD_MAX session, NOT defects, no decision** (numbered as Simon saw them):
+       **4.** the warm writing renditions straight into the proxy cache, as Discography's `Covers.pm` `_warm`
+       does (`Slim::Utils::ImageResizer->resize` with the proxy cache): the handler then sees device requests
+       only, which answers the NEXT SESSION section's trap and removes finding 2 (already a "carry-over idea,
+       NOT agreed" in the slow-artwork investigation). **5.** a cold size cut from the proxy's cached UNSIZED
+       cover instead of a re-download (unverified: the cache entry's shape was not checked). **6.**
+       `_coverLaunch`'s per-group completion does nothing with one spec (goes with 4).
+    7. **Stale install states in this ledger — FIXED:** the index rows for slow artwork and for
+       `getRecordingMetadata`, and §B `SLOW ARTWORK`, still said 1.0.34 / 1.0.36 "built, not installed".
+  - **SECOND REVIEW 2026-10-16: the 1.0.37 change ON ITS OWN** (Simon: "review it first" before the push).
+    The delta was separated from 1.0.36 in the scratchpad (the 1.0.36 files rebuilt from the edits and checked:
+    the rebuilt suite gives 166 on the rebuilt code, the recorded count). **No defect in the new `_lbResetIn`
+    arithmetic.** Premise checked by the review: ListenBrainz's limiter (brainzutils) is a FIXED window and
+    states the reset as `reset - int(now)`, never less than the real time left, so waiting the stated reset
+    always lands in a fresh window. Six findings:
+    1. **A chunk refused on its LAST allowed retry is dropped and the next chunk goes straight out into the
+       window that refused it — Raised, OPEN, no decision. Pre-dates 1.0.37 (the 1.0.35 caller).** The lookup
+       never writes the shared deadline (deliberate, 1.0.35), so after `LB_RETRY_MAX` the next chunk's
+       `_lbWait()` reads 0. Cost: one extra refused request per give-up, then that chunk backs off as normal;
+       §7 pins the immediate send. 1.0.37 makes a third in-window refusal a little more reachable (the second
+       wait no longer doubles).
+    2. **Stale install state for 1.0.37 — FIXED** (the index row, this round's header, the NEXT SESSION
+       pointer).
+    3. **`ref $resp && $resp->can('headers')` would die on an UNBLESSED ref — CLEARED, no writer.** LMS 9.1
+       `SimpleAsyncHTTP::onError` hands the error callback an `HTTP::Response` or undef, never a plain ref, and
+       nothing else calls it. The same line is in `_lbNoteLimit`, unchanged. Re-raise only with a caller that
+       passes something else.
+    4. **The header PARSE was no longer pinned shared — FIXED (suite).** The read is still written out in both
+       subs, and the new §10 compared them on the floor only, so a regex loosened in one copy passed. §10 now
+       compares both at attempt 1 (where nothing grows) on 16 header values, messy ones included (`'4 '`,
+       `' 7'`, `'+4'`, `'-3'`, `'1e3'`, `''` ...). Anti-test: `_lbResetIn`'s regex loosened alone, 3 red, only
+       there.
+    5. **Findings 5 and 6 of the first round were not labelled — FIXED** (4-6 above).
+    6. **`my $meta` re-declared in §6(e), a compile warning on every run — FIXED.**
+    Suite 179 → **195**, no warnings; the four earlier mutants still red (11, 8, 4, 1); all 40 suites exit 0.
+    Plugin code unchanged by this round, so no rebuild: 1.0.37 as installed.
+
 ## Slow artwork / server freezes — investigation 2026-09-21 (NO code changed, fix NOT designed)
+
+> **CAUSE FOUND 2026-10-03, in Discography (its CLAUDE.md §A3 `THE FREEZE IS TLS 1.3`).** `Net::HTTPS::NB` (LMS
+> `CPAN/`) does not override `can_read`, so `my_readline`'s EAGAIN redo is a BLOCKING `select`; under TLS 1.3 the
+> session tickets arrive before the answer, so the loop waits out the server's think time. Reproduced with LMS
+> 9.1's own reader: worst call 0.4-13.8 s per archive cover by default, at most 0.14 s with
+> `SSL_version => 'TLSv1_2'` (SimpleAsyncHTTP's `options`, every redirect hop). The image proxy's own fetch takes
+> no options, so the fix is to download the cover yourself and hand the proxy a `file:` url from an async handler
+> (LMS 9.0+). Discography 0.56.44 does exactly this (its A2 `ARCHIVE COVERS LOAD IN THE VIEW`), BUILT 2026-10-03,
+> **VERIFIED LIVE 2026-10-03** (worst ping 0.22 s while 12 covers downloaded on screen; its dev log 0.56.44 "Live
+> check RESULTS"). Simon: *"if this works then we should likely look to implement in LBF as well"*: Discography's
+> check passed, so LBF is next when Simon says. Its views were checked unaffected (W/C 28 September 2026, 24
+> covers, median 0.04 s). **BUILT IN LBF 1.0.34, 2026-10-14** — see the section above.
 
 **Why this is here:** after 1.0.15, covers that are NOT yet in the proxy cache still load slowly
 and each one briefly freezes the whole server. Simon: find the cause before designing anything,
@@ -343,12 +810,14 @@ fetch should show a long single `select` on the archive.org socket.
 | TLS in general | other TLS 1.3 hosts (e.g. postman-echo) do not stall; hosts that send a post-handshake record (archive.org, httpbingo) do |
 | "loading from cache isn't optimised" | cached renditions: median 6ms, no stall |
 | the Monday episodes were not captured with debug | they were: Mac, 08:43 (see the cover re-walk memo section) |
-| **Material asks a release row for a SIZED cover (`_150`/`_300`/`_600x600_f`)** — the premise of `COVER_SPECS`, the warm, and the "largest ask is _600x600_f" comment on the 1200 swap in `Plugin.pm` | 2026-09-22: every device request was UNSIZED `…/image.jpg` (iPhone 125, Mac 14, Simon's Chrome devtools on tile view), so the 1200px original was served (avg ~340–480KB, up to 849KB). Cause: Material 6.4.10 `browse-resp.js` sizes the row (`resolveImage(icon‖icon-id, …, LMS_LIST_IMAGE_SIZE)`), then `mapIcon(i, command)` falls through (`mapIconType` returns false on any `imageproxy/` icon) and runs `item.image = item.icon`, overwriting the sized URL with the raw one. Only an `icon-id` row keeps its size. LMS `Control/XMLBrowser.pm` emits `icon-id` only for an item `icon` that is NOT `http…`; an item `image` always goes out as `icon`. Reproduced by running the served functions under `jsc`: `icon` → `image.jpg`, `icon-id` → `image_300x300_f.jpg`. The same on `main` (rows have been `image => https…` since June) and for Qobuz rows (whose source is a 600px file, so it doesn't show). **Material's dev confirmed it a Material BUG 2026-09-22, fix due in the NEXT Material release** — so LBF's sized warm (150/300/600 off the 1200 source) is the RIGHT design and stays; NO LBF change. After Simon updates Material: re-log `artwork.imageproxy` + `network.http` and confirm rows request `image_300x300_f.jpg` (150 non-retina) served from cache. Known side-note for their dev: `toggleBrowseImageSize` only matches a size at end-of-string or before `.png`, so a `.jpg` tile keeps the list size (300) — harmless, warmed |
+| **Material asks a release row for a SIZED cover (`_150`/`_300`/`_600x600_f`)** — the premise of `COVER_SPECS`, the warm, and the "largest ask is _600x600_f" comment on the 1200 swap in `Plugin.pm` | 2026-09-22: every device request was UNSIZED `…/image.jpg` (iPhone 125, Mac 14, Simon's Chrome devtools on tile view), so the 1200px original was served (avg ~340–480KB, up to 849KB). Cause: Material 6.4.10 `browse-resp.js` sizes the row (`resolveImage(icon‖icon-id, …, LMS_LIST_IMAGE_SIZE)`), then `mapIcon(i, command)` falls through (`mapIconType` returns false on any `imageproxy/` icon) and runs `item.image = item.icon`, overwriting the sized URL with the raw one. Only an `icon-id` row keeps its size. LMS `Control/XMLBrowser.pm` emits `icon-id` only for an item `icon` that is NOT `http…`; an item `image` always goes out as `icon`. Reproduced by running the served functions under `jsc`: `icon` → `image.jpg`, `icon-id` → `image_300x300_f.jpg`. The same on `main` (rows have been `image => https…` since June) and for Qobuz rows (whose source is a 600px file, so it doesn't show). **Material's dev confirmed it a Material BUG 2026-09-22, fix due in the NEXT Material release** — so LBF's sized warm (150/300/600 off the 1200 source) is the RIGHT design and stays; NO LBF change. After Simon updates Material: re-log `artwork.imageproxy` + `network.http` and confirm rows request `image_300x300_f.jpg` (150 non-retina) served from cache. Known side-note for their dev: `toggleBrowseImageSize` only matches a size at end-of-string or before `.png`, so a `.jpg` tile keeps the list size (300) — harmless, warmed. **UPDATE 2026-10-09 — FIXED IN 6.4.11, REVERTED IN 6.4.12, STILL REVERTED UPSTREAM.** 6.4.11 (`7a58840c4`, 2026-09-22): `mapIcon` overwrites `image` only for an `http` icon, and `toggleBrowseImageSize` learned `.jpg`. 6.4.12 (`37b4ed287`, 2026-10-05, "Fix some broken lists (e.g. 'Radios' on home screen)", issue #1280: 6.4.11 garbled the Radios strip) put the overwrite back for every icon; the `.jpg` toggle stayed. The rig serves 6.4.12 (`material.min.js?r=6.4.12`, its `mapIcon` read: no `http` check); upstream master (6.4.13 notes) still has the revert. Simon reported LBF had *"lost everything"* (covers); measured: 12 covers (W/C 5 Oct, This Year) at `_300x300_f` 11 in 0.02 s (warmed, cached), the same 12 UNSIZED 12 of 12 cold, 2.0-8.5 s, 104-541 KB each. LBF's cache was NOT lost and nothing cleared it (Discography's ledger §A3 row `Discography shares a cover cache with LBF` has the full check): devices are asking for the unsized size again, which LBF does not warm. Options put to Simon (none decided): warm the unsized rendition too, as Discography does (SPECS `''`: the 1200 px file the warm already downloads, stored as fetched, no extra request; cost: disk and devices pulling ~300-500 KB originals); raise the revert with Material's dev; or emit rows as `icon-id` (pre-proxied), which Material sizes — measured on 6.4.10 only, needs re-checking on 6.4.12 and the web skins. **Simon 2026-10-09: *"will need to flag it to him there is a regression"*** — he raises the revert with Material's dev; no LBF change decided. **DECIDED 2026-10-14, BUILT 1.0.34: the warm asks for the UNSIZED cover only** (`COVER_SPECS => ['']`). Measured that day: no client asks for 150/300/600 — Material 6.4.12 asks unsized, the Default skin asks `_50x50_o` / `_100x100_o` (no extension), Classic shows no row covers. Simon: *"if material doesnt use it then not much point does classic skins"*. |
 | the LMS log strips the resize spec from the path | a hand-sent `image_300x300_f.jpg` logs as `Resize specification: 300x300_f.jpg` and serves the warm's 27KB rendition |
 | the server restart makes devices re-download covers | 12:27 (straight after a restart): the iPhone opened For You and asked for NONE of its 13 covers; the fade-in is the device decoding 1200px originals, which is visible even from its own cache |
-| **Warming ONE rendition (say 500x500) is enough — LMS will make the other sizes from it**, and "other plugins do it that way" (Simon, 2026-09-23) | MEASURED ON THE RIG, both halves. (a) On a release whose 150/300 were already cached, asking for a size the proxy did NOT hold — `_400x400_f` — took **1.78s** (12,807 B); asking again took 0.034s. The cached renditions answer in 0.028–0.045s. So LMS does not derive a size from a rendition it holds: it goes back to the source. Mechanism in `Slim/Web/ImageProxy.pm`: the cache key is the WHOLE request path including the spec, the only fallback is `$path2` (the `.png`-stripped variant, NOT an unsized original), and `_resizeFromFile` keeps only the resized body per waiter's `cachekey`. (b) **Qobuz behaves identically where it counts** — its rows are the same shape (`/imageproxy/https%3A%2F%2Fstatic.qobuz.com%2F…%2F<id>_600.jpg/image.jpg`, `image` so it goes out as `icon`), and an unheld `_412x412_f` cost **0.117s** against 0.042s warm, i.e. it went back to its source too. (Its registered handler then maps each spec to a DIFFERENT `static.qobuz.com` size via `getRightSize` — verified 2026-09-03, see [[material-row-artwork]] — so Qobuz does not even coalesce: it downloads per spec. It gets away with it because `static.qobuz.com` answers in 0.05–0.09s where archive.org takes 2–8s.) So `COVER_SPECS` = the three sizes Material asks for is the RIGHT shape, and it is already minimal: one CAA download per release, three renditions sharing it (`_coverLaunch` fires them in one turn, `_resizeFromFile` resizes every queued waiter from the one body). **Simon's call 2026-09-23 after seeing the numbers: leave the warm alone.** The intuition comes from LIBRARY artwork, which does work that way — the original is a file on disk, so any size is cheap; proxied remote artwork has no file |
-| **archive.org sends no `Cache-Control: max-age` or `Expires`, so "the downloaded original is genuinely never cached"** — stated in `Plugin.pm`'s image-proxy handler comment | MEASURED FALSE 2026-09-23. The FINAL response (after the 307 → 302 → CDN-node chain) carries `cache-control: max-age=21600` and `expires: <+6h>`. `Slim/Networking/SimpleHTTP/Base.pm` caches when it sees either, the proxy calls `SimpleAsyncHTTP` with `{cache => 1}`, the key is `_cacheKey($self->url)` — and `$self->url` is set ONCE from the REQUESTED url (`Base.pm` line ~74) and never rewritten by redirects (`SimpleAsyncHTTP.pm` mentions `url` only in a log line) — and because 21600 < the 1-day cap it also sets `$no_revalidate`. **So for 6 hours after a download, another spec of the same release is resized from the cached body with NO network at all.** Likely origin of the wrong belief: the 307 and 302 hops carry no cache headers, so a check that stopped at the redirect sees exactly what the comment claims. It does NOT rescue the one-rendition idea: the warm runs daily and that cache lives 6h, so for ~18h of every day an unwarmed size is still a cold fetch. **The comment in `Plugin.pm` is stale — correct it on the next build that happens for another reason; not worth a build of its own, but a change that reasons from it will reason wrongly** |
-| **`front-1200` vs `front-500` is a SPEED question** (the basis for re-opening the source-size choice) | It is a BANDWIDTH question only. 14 real releases off the live LB feed: `front-250` 27.2 KB mean, `front-500` 75.8 KB, `front-1200` 284.9 KB — 1200 is 3.76x the bytes of 500. But fetch time does not track size: same releases, `front-500` 2.4–8.5s against `front-1200` 2.0–5.7s, one release taking 8.5s at 500 and 3.3s at 1200. That matches the handler's own 2026-09-02 figure (20 covers 8-way, 5.35s at `_thumb250` vs 6.33s at `_thumb1200`). archive.org is latency-bound at every size; Qobuz's CDN answers the same class of file in 0.06–0.14s. A smaller source would cut CAA bandwidth 3.8x and save no measurable time, and the 600 tile would upscale 1.2x. **Declined on that basis 2026-09-23; `front-1200` stays.** Also seen in the sample: 2 of 5 releases answered with 170-byte error bodies from archive.org, which is the flakiness `lbf:imgmiss:` absorbs |
+| **Warming ONE rendition (say 500x500) is enough — LMS will make the other sizes from it**, and "other plugins do it that way" (Simon, 2026-09-23) | MEASURED ON THE RIG, both halves. (a) On a release whose 150/300 were already cached, asking for a size the proxy did NOT hold — `_400x400_f` — took **1.78s** (12,807 B); asking again took 0.034s. The cached renditions answer in 0.028–0.045s. So LMS does not derive a size from a rendition it holds: it goes back to the source. Mechanism in `Slim/Web/ImageProxy.pm`: the cache key is the WHOLE request path including the spec, the only fallback is `$path2` (the `.png`-stripped variant, NOT an unsized original), and `_resizeFromFile` keeps only the resized body per waiter's `cachekey`. (b) **Qobuz behaves identically where it counts** — its rows are the same shape (`/imageproxy/https%3A%2F%2Fstatic.qobuz.com%2F…%2F<id>_600.jpg/image.jpg`, `image` so it goes out as `icon`), and an unheld `_412x412_f` cost **0.117s** against 0.042s warm, i.e. it went back to its source too. (Its registered handler then maps each spec to a DIFFERENT `static.qobuz.com` size via `getRightSize` — verified 2026-09-03, see [[material-row-artwork]] — so Qobuz does not even coalesce: it downloads per spec. It gets away with it because `static.qobuz.com` answers in 0.05–0.09s where archive.org takes 2–8s.) So `COVER_SPECS` = the three sizes Material asks for is the RIGHT shape, and it is already minimal: one CAA download per release, three renditions sharing it (`_coverLaunch` fires them in one turn, `_resizeFromFile` resizes every queued waiter from the one body). **Simon's call 2026-09-23 after seeing the numbers: leave the warm alone.** **SUPERSEDED 1.0.34 (2026-10-14), and NOT because the measurement was wrong:** the warm now warms ONE rendition, the unsized one, because it is the only one any client asks for (Material 6.4.12 reverted its row sizing). The finding still stands: a size not warmed is a cold source fetch — since 1.0.34 a TLS 1.2 download by CoverFetch, not the proxy's freezing one. The intuition comes from LIBRARY artwork, which does work that way — the original is a file on disk, so any size is cheap; proxied remote artwork has no file |
+| **archive.org sends no `Cache-Control: max-age` or `Expires`, so "the downloaded original is genuinely never cached"** — stated in `Plugin.pm`'s image-proxy handler comment | MEASURED FALSE 2026-09-23. The FINAL response (after the 307 → 302 → CDN-node chain) carries `cache-control: max-age=21600` and `expires: <+6h>`. `Slim/Networking/SimpleHTTP/Base.pm` caches when it sees either, the proxy calls `SimpleAsyncHTTP` with `{cache => 1}`, the key is `_cacheKey($self->url)` — and `$self->url` is set ONCE from the REQUESTED url (`Base.pm` line ~74) and never rewritten by redirects (`SimpleAsyncHTTP.pm` mentions `url` only in a log line) — and because 21600 < the 1-day cap it also sets `$no_revalidate`. **So for 6 hours after a download, another spec of the same release is resized from the cached body with NO network at all.** Likely origin of the wrong belief: the 307 and 302 hops carry no cache headers, so a check that stopped at the redirect sees exactly what the comment claims. It does NOT rescue the one-rendition idea: the warm runs daily and that cache lives 6h, so for ~18h of every day an unwarmed size is still a cold fetch. **The comment in `Plugin.pm` is stale — correct it on the next build that happens for another reason; not worth a build of its own, but a change that reasons from it will reason wrongly.** **DONE 1.0.34: the handler and its comment were replaced (CoverFetch).** |
+| **`front-1200` vs `front-500` is a SPEED question** (the basis for re-opening the source-size choice) | It is a BANDWIDTH question only. 14 real releases off the live LB feed: `front-250` 27.2 KB mean, `front-500` 75.8 KB, `front-1200` 284.9 KB — 1200 is 3.76x the bytes of 500. But fetch time does not track size: same releases, `front-500` 2.4–8.5s against `front-1200` 2.0–5.7s, one release taking 8.5s at 500 and 3.3s at 1200. That matches the handler's own 2026-09-02 figure (20 covers 8-way, 5.35s at `_thumb250` vs 6.33s at `_thumb1200`). archive.org is latency-bound at every size; Qobuz's CDN answers the same class of file in 0.06–0.14s. A smaller source would cut CAA bandwidth 3.8x and save no measurable time, and the 600 tile would upscale 1.2x. **Declined on that basis 2026-09-23; `front-1200` stays.** **REVERSED 2026-10-14, BUILT 1.0.34: `front-500`** (Simon: *"why do we need 1200px 500 will suffice and take up less space, I already said previously happy to let material to then resize and this is a smaller download to start with"*). The no-time-saved finding still holds; what changed is that Material 6.4.12 asks for the UNSIZED cover, so the source size IS what a device downloads and what the proxy stores (75.8 KB vs 284.9 KB mean). The 600 tile no longer exists to upscale. Also seen in the sample: 2 of 5 releases answered with 170-byte error bodies from archive.org, which is the flakiness `lbf:imgmiss:` absorbs. **Owed at the next main merge (Simon 2026-10-09: *"something we should mention is an advantage if on a platform that supports it"*):** a README tip to turn on LMS's resizing helper — the same tip and source facts as Discography's (its ledger, `THE RESIZING HELPER`). |
+| **`lbf coverstats` stalls the server ~2.3 s** — my own claim in the 1.0.34 live check, carried into memory | `coverstats DOES NOT STALL` — MEASURED FALSE 2026-10-14 18:30, rig quiet: four calls at 15 s spacing under a 50 ms `version` ping, 0.13–0.14 s wall each, own `elapsed` 0.10 s, 870 reads, 885 pings, worst 0.07 s. The call that took 2.26 s was NOT a first call (a watcher had called it 9 times in the 90 s before), and it landed within a second of the catch-up warm's last stage ending (`genres_lastfm_all`, saved 18:19:23). `Slim::Web::ImageProxy::Cache->new()` returns LMS's singleton, so it costs nothing. **What stalled at 18:19:23 is UNKNOWN.** Measured from outside, so it cannot be told from a network blip, and the log has no in-server heartbeat across 18:19:23–26.98 (the DNS lines show the Last.fm pacer at exactly 1.000 s until 18:19:22, then Qobuz from 18:19:26.98) |
+| **The end-of-warm `_warmReport` walk is that stall** — it runs `_genresFor` over the whole All Releases feed (2,145 releases) in one turn, for a debug line, with debug off too; the last fallback, `_lastfmGenres` → `peekLastfmTags`, is a SQLite read per release on a cold 60 s memo | MEASURED FALSE 2026-10-14: worst case **19 ms** on the Mac, 2,145 releases with EMPTY meta (every release reaching the fallback), 1,912 real SQLite reads (a scratch copy of `tools/bench_walk.pl` with the `peekLastfmTags` stub replaced by a real `lastfm_tags` SELECT, and `lastfmConfigured` stubbed). Even at ~10x for the rig that is ~0.2 s. The detail warm that `$branchDone` releases at the same moment runs one job per turn, re-armed 50 ms apart (`DetailWarm::_tick`), so it is no obvious culprit either |
 
 **How the others do artwork (checked 2026-09-21):**
 - **Community API** (api.lms-community.org) hosts NO images. `/album/<t>/<a>/cover` and
@@ -984,11 +1453,16 @@ because line numbers rot on the next edit.
 | THREE pumps touch Spotify — `_resolveTracks`(`paced`), `_detailPriorityBusy` (DetailWarm queue ONLY), and `_buildAlbumsData`'s trending-albums gate (paced 1.0.4). "The album side is `_detailPriorityBusy`" was WRONG and hid the third for two rounds | A2 | `THREE PUMPS TOUCH SPOTIFY, NOT TWO` |
 | 1.0.3 review — THREE findings. (1) the trending-albums streaming gate was unpaced — `$warm` off `$onPending`, plus `$pumping`/`$gapTimer`, built 1.0.4; a paced gate times out into the 1h TTL: ACCEPTED, Simon's call. (2) `_buildingEnd` freed a NEWER pass's flag after the backstop expired — the flag is now a token. (3) a synchronous Spotify refusal skipped the paced gap — the resolvers signal it, `$holding` stops the loop. (2)+(3) built 1.0.5. **Round CLOSED by Simon 2026-09-16.** Closes those defects only | C | `CLOSED IN THE 1.0.3 REVIEW —` |
 | 1.0.5 review (round four on the back-off): NO findings — records what was checked across all three fixes, and one PRE-1.0.4 observation deliberately not reported (the albums gate files a refused album as a drop). Round CLOSED by Simon; pushed to `dev`. Not a suppression of the fix code | C | `CLOSED IN THE 1.0.5 REVIEW —` |
-| Slow artwork / server freezes: cold archive.org cover fetch freezes LMS ~0.5s. Cause = LMS `Net::HTTP::Methods::my_readline` blocking `select` (UNVERIFIED, strace pending), NOT resizing/size/DNS/TLS-in-general/HQPlayer. Lying markers FIXED in 1.0.18 (the warm asks the proxy's cache, key = slash-less + url-DECODED; `lbf:imgwarm:` retired; failures held 1d via `lbf:imgmiss:`). Cold fetches while browsing = Step 2, OPEN | B | `SLOW ARTWORK / SERVER FREEZES` |
-| ONE cached rendition is NOT enough and Qobuz does not do that: LMS refetches the SOURCE for any size it does not hold (measured 1.78s vs 0.04s; Qobuz 0.117s vs 0.042s). `COVER_SPECS` stays at three; `front-1200` stays (bytes, not speed). Simon: leave the warm alone, 2026-09-23 | A3 | `Warming ONE rendition` |
+| Slow artwork / server freezes: cold archive.org cover fetch freezes LMS. Cause FOUND (Discography §A3 `THE FREEZE IS TLS 1.3`: `Net::HTTPS::NB`'s blocking read under TLS 1.3), NOT resizing/size/DNS/HQPlayer. Lying markers FIXED in 1.0.18 (the warm asks the proxy's cache, key = slash-less + url-DECODED; `lbf:imgwarm:` retired; failures held 1d via `lbf:imgmiss:`). Archive covers downloaded over TLS 1.2 by CoverFetch since 1.0.34, INSTALLED + VERIFIED LIVE 2026-10-14 (freeze gone: worst ping 0.49 s over 59 cold downloads, was 11.3 s; the sub-second residual's cause unknown); LBF's other HTTPS calls still TLS 1.3 | B | `SLOW ARTWORK / SERVER FREEZES` |
+| `getRecordingMetadata` has no 429 back-off (5 refused chunks on the Weekly Tracks map, 2026-10-14). A fix on the SHARED function was REVERTED 2026-10-15 (Simon): it changed playlists, follow list and DSTM, which always worked. A CALLER-SCOPED fix is BUILT as 1.0.35 2026-10-15: opt-in `wait_until` on the Weekly Tracks map and `$fillMeta` only, every wait inside the fan-out's own 30 s. It READS the shared deadline and never WRITES it (deliberate, not a finding); other callers are unchanged. VERIFIED LIVE 2026-10-15, but that check logged the 2 s floor: code review 2026-10-15 found `_lbResetIn` read the header off the wrong callback argument; FIXED in 1.0.36 (reads the 3rd), INSTALLED 2026-10-16, Reset-In live check STILL OWED (no refusal occurred). Code review 2026-10-16 (Simon: "fix 1 & 7"): a STATED reset is no longer grown by the attempt, only the floor is; BUILT as 1.0.37, INSTALLED 2026-10-16, install verified live, reviewed on its own (no defect); `_lbNoteLimit` untouched. Open, no decision: after the last retry the next chunk goes straight into the spent window (pre-dates 1.0.37) | top | `getRecordingMetadata HAS NO 429 BACK-OFF` |
+| 1.0.34: archive covers downloaded by `CoverFetch` over TLS 1.2 (handler ungated, coalesced per source url, file hand-off, one retry, none on 404); source front-500; the warm asks for the UNSIZED cover only (`COVER_SPECS ['']`) — Simon 2026-10-14. HOLD_MAX / queue / Discogs NOT ported, deliberately | top | `## Cover downloads over TLS 1.2` |
+| ONE cached rendition is NOT enough and Qobuz does not do that: LMS refetches the SOURCE for any size it does not hold (measured 1.78s vs 0.04s; Qobuz 0.117s vs 0.042s). The measurement stands; **the 2026-09-23 decisions are SUPERSEDED 1.0.34** (Simon 2026-10-14): `COVER_SPECS ['']`, the unsized cover only, because no client asks for any other; source `front-500` | A3 | `Warming ONE rendition` |
 | Slow-artwork rework 1.0.16–1.0.31 (truthful warm via the proxy's own cache, `lbf:imgmiss:` holds + daily retry, provenance on `%coverRank`, saved last warm, home shelves = browse): every round CLOSED by Simon 2026-09-23, pushed to `dev`; cumulative review NO findings. Closes those defects only; the code is open to review. 1.0.31 NOT installed | C | `ALL REVIEW ROUNDS 1.0.16–1.0.31 CLOSED` |
 | Web-skin dividers: Default/Classic get `type=>'textarea'` with NO image (`_webSkin`/`_divType`/`_divImage`); Classic losing row covers is the ACCEPTED cost; Material untouched. 1.0.8: `_webify` pass (feedMode = web on the itemActions CLI route, text rows -> textarea, `_webBounce` for nextWindow) | A2 | `WEB-SKIN DIVIDERS ARE TEXTAREA` |
 | `lbf:stream:` NOT bumped for 1.0.33's spaced-slash guard in `_albumMatches` (fleet sync, DSC 0.51.7): a two-fer cached as a match keeps it until the entry ages out. Simon overruled the bump 2026-09-24: *"any failed matches can be redone"* | A2 | `DELIBERATELY NOT BUMPED (stays 29)` |
+| 1.0.34/1.0.35 CLEARED ON EVIDENCE (code review 2026-10-15): `CoverFetch`'s `original_path` naming a temp file that is later deleted is harmless; `$mapBy` from whole-second `time()` only shortens the window; "the longest build is unchanged" holds, give or take one retry's round trip | A2 | `CLEARED 2026-10-15: COVERFETCH ORIGINAL_PATH, $mapBy` |
+| `_lbNoteLimit` reads `X-RateLimit-Reset-In` off the wrong callback argument, so the SHARED deadline is always 2 s then 4 s: KEPT by Simon 2026-10-15 ("Weekly Tracks only"); only `_lbResetIn` reads the response. Honouring it shared would hold every LB caller, the detail-page tracklist (DETAIL_TIMEOUT 10 s) among them | A2 | `_lbNoteLimit TAKES THE FLOOR, BY DECISION` |
+| `CoverFetch::handler` holds every device cover request with no cap; a failing cover holds a browser connection on every draw (37.2 s live, 2026-10-16). SCHEDULED: Simon 2026-10-16, port Discography's `HOLD_MAX` next session. Trap: the warm's covers go through the same handler (`_coverLaunch` over 127.0.0.1), so a capped `''` would pin `lbf:imgmiss:` for a day | B | `COVERFETCH HOLDS EVERY DEVICE REQUEST` |
 
 **Two standing rules that kill most repeat findings:**
 
@@ -1351,9 +1825,45 @@ always with its reason, and those stay suppressed. The code a fix added is new a
     only, not a stored decision), `README.html`/`CHANGELOG.md` deliberately untouched per the standing
     rule. `t_loads.pl` 20/20 against the working tree; `perl -c` clean via that harness.
 
+- **CLEARED 2026-10-15: COVERFETCH ORIGINAL_PATH, $mapBy — `CoverFetch::handler`, `FILE_TTL`,
+  `original_path`, `Browse.pm` `$mapBy` / `FANOUT_DEADLINE`, `getRecordingMetadata wait_until`.** Not
+  findings, measured in the code review of 1.0.34 + 1.0.35 (2026-10-15):
+  (1) **The proxy cache entry's `original_path` naming CoverFetch's temp file, deleted after
+  `FILE_TTL` 120 s, is harmless.** `Slim::Web::ImageProxy::getImage` reads its own
+  `Slim::Web::ImageProxy::Cache` and never looks at `original_path`, and that cache purges by age
+  only. The one reader that does look (`Slim::Web::Graphics::_cached`) serves `/music` paths, and
+  it checks `-r $orig` first anyway, so a missing file still returns the cached entry (LMS 9.x source).
+  (2) **`$mapBy = time() + FANOUT_DEADLINE` uses whole-second `time()`** while the wait test uses
+  `Time::HiRes::time()`, so the window is up to 1 s SHORTER than the fan-out's own deadline. That
+  is the safe direction: a retry can only be refused a slot, never sent late.
+  (3) **"The longest build is unchanged" (1.0.35) holds**: every wait ends by `$mapBy`. The one
+  residual is a retry sent just inside the window, whose answer can land up to one ListenBrainz
+  round trip later (0.23 s median batch, measured 2026-08-13).
+
+- **`_lbNoteLimit TAKES THE FLOOR, BY DECISION` — `_lbNoteLimit`, `_lbWait`, `X-RateLimit-Reset-In`,
+  `LB_BACKOFF_MIN`, the error callbacks of `getReleaseGroupMetadata`, `_getUserStats`,
+  `_fetchLbTracklist`.** NOT A FINDING. Its three callers hand it the error callback's FIRST argument (the
+  SimpleAsyncHTTP object, no headers on a failure), so the shared deadline is always 2 s, then 4 s, and
+  never the server's stated reset. Found in the code review of 2026-10-15; **Simon chose "Weekly Tracks
+  only" the same day**, so only `_lbResetIn` (the Weekly Tracks lookup, inside its own window) reads the
+  response. The reason, as a fact: honouring the reset in the SHARED deadline makes every ListenBrainz
+  caller wait up to ~10 s (20 s on a second refusal, the × attempt growth), and the release detail page's
+  tracklist (`_fetchLbTracklist`, waits `_lbWait()` before it sends) renders under `DETAIL_TIMEOUT` 10 s.
+  Today it retries into the spent window and falls back to MusicBrainz. Pinned: `t_recmetabackoff.pl` §13,
+  anti-tested per caller. Reopen only with a decision to change the shared timing, not as a bug.
+
 ### B. KNOWN-OPEN AND ACCEPTED — do not re-report as new
 
-- **SLOW ARTWORK / SERVER FREEZES — `_warmCovers`, `_focusReleaseCovers`, `_coverLaunch`, `_coverProxyWarm`, `lbf:imgwarm:`, `lbf:imgmiss:`.** Markers-on-placeholder and marker-outlives-entry: FIXED in 1.0.18 (built 2026-09-21, not yet installed): the warm asks the image proxy's own cache and holds failures for 1d. STILL OPEN: uncached archive.org fetches run on the event loop while the user browses (each freezes LMS ~0.5s via an LMS core HTTPS read bug) — Step 2 of the plan. Known, not missed. Full write-up: the "Slow artwork / server freezes — investigation" section above the ledger.
+- **COVERFETCH HOLDS EVERY DEVICE REQUEST — `CoverFetch::handler`, `%fetching`, `HOLD_MAX`, `RETRY_GAP`,
+  `FETCH_TIMEOUT`, `WATCHDOG`.** Known and SCHEDULED, not missed: every device cover request CoverFetch must
+  download is held until it lands or fails, with no cap, so held covers can fill a browser's ~6 connections
+  and queue Material's own requests; a failing cover is held again on every draw (live 2026-10-16: 37.2 s
+  for `e0e5d36a`). **Simon 2026-10-16: port Discography's `HOLD_MAX` next session.** The plan, the warm trap
+  (`_coverLaunch` goes through the same handler, so a capped `''` would pin `lbf:imgmiss:` for a day) and the
+  carriers: the NEXT SESSION section at the top of this file. A review may report a defect in the PORT once
+  it is built; the missing cap itself is not new.
+
+- **SLOW ARTWORK / SERVER FREEZES — `_warmCovers`, `_focusReleaseCovers`, `_coverLaunch`, `_coverProxyWarm`, `lbf:imgwarm:`, `lbf:imgmiss:`.** Markers-on-placeholder and marker-outlives-entry: FIXED in 1.0.18 and carried in every build since: the warm asks the image proxy's own cache and holds failures for 1d. **The freeze: FIXED in 1.0.34, INSTALLED + VERIFIED LIVE 2026-10-14** — uncached archive.org fetches used to run on the event loop while the user browsed, each freezing LMS (TLS 1.3, Discography §A3 `THE FREEZE IS TLS 1.3`); `CoverFetch` now downloads them over TLS 1.2 (worst ping 0.49 s over 59 cold downloads, was 11.3 s). **Still open, known, not missed:** that sub-second residual (cause unknown), LBF's other HTTPS calls (still TLS 1.3), and cold fetches while browsing (Step 2 of the plan). Corrected 2026-10-16: this entry said 1.0.34 was "built, not installed" for two days after it was verified live. Full write-up: the "Slow artwork / server freezes — investigation" section above the ledger.
 - ~~**`matcher_sync_check.py` exits 1.**~~ **CLOSED in 0.9.194** — the hold was
   lifted 2026-08-29 and the sync is done (PFR 0.9.33, LBF 0.9.194). **The check
   now exits 0, and a non-zero exit is a real finding again.** Search Hub is
@@ -2059,6 +2569,7 @@ ListenBrainzFreshReleases/
 ├── Settings.pm                        # CSRF-protected settings page (General / Streaming Services / For You / All Releases)
 ├── DB.pm                              # The durable SQLite store behind the release feeds. THREE TIERS: BASE (release/feed_member/feed_day/feed_meta/bandcamp_pin/follow_item) invalidates only through BASE_VERSION; FACTS (release_group/recording/artist) through their own *_FACT_VERSION; DERIVED (kv) through per-family key versions. Ordinary version changes preserve all three; `wipeDerived` + `wipeGenres` run only for an explicit clean-load test
 ├── DetailWarm.pm                      # The overnight/background DETAIL pre-warm queue (0.9.200) — pre-resolves a new release's tracklist and streaming matches so opening it is a store read, not a live fetch. Priority-keyed sources, restart checkpoints, a worker watchdog; section date bounds come from Browse::_sectionBounds (the UNION of the For You and MuSpy windows — see the 0.9.207 entry for why a per-release source tag loses the prewarm)
+├── CoverFetch.pm                      # (1.0.34) The Cover Art Archive downloader: the image proxy's handler for coverartarchive.org (registered UNGATED in Plugin.pm). Downloads each cold cover itself at front-500 (SOURCE_SIZE) over TLS 1.2 (TLS 1.3 froze the server, Discography §A3), one download per source url however many requests join it, kept as <cachedir>/ListenBrainzFreshReleasesCovers/<md5>.jpg for FILE_TTL 120 s and handed to the proxy as a file: url; one retry RETRY_GAP 2 s later (none on 404), WATCHDOG 150 s, '' (the placeholder) to every waiter on failure; init clears leftovers. Ported from Discography's Covers.pm, download half only. Suite: tools/t_coverfetch.pl
 ├── SingleFlight.pm                    # SHARED FLEET MODULE (canonical copy — see tools/singleflight_sync_check.py). The one async coalescing registry: claim / park / fan out / watchdog. Replaces the THIRTEEN hand-rolled guards across four repos (LBF %BUILDING/%INFLIGHT/%coverQueued/%sortInFlight/%agenInFlight, LL %counting/%trackPending, PFR %PENDING/%RESOLVING, DSC %nameRefetched/%candWaiting/%bandsInFlight/%officialInFlight) that between them produced the same four review findings, one site at a time, for weeks
 ├── Diag.pm                            # Server-side connectivity report — probes every upstream host (LB, LB Labs, MusicBrainz via _mbBase, the MB search index, CAA, Last.fm, MuSpy) in parallel and returns ok/warn/fail/skip per target; driven by the ["lbf","diag"] CLI dispatch in Plugin.pm and by the Settings page's Connection Check section
 ├── install.xml                        # <extension> format, icon_svg.png (version in <version>)
@@ -2094,6 +2605,59 @@ script as a `<meta refresh>` redirect to `README.html`. **Don't hand-edit `READM
 part of the plugin zip, so no zip rebuild / sha bump is needed when they change.
 
 ## Current Version
+
+**1.0.37** — built 2026-10-16 (zip sha 49a4d286), committed to dev with 1.0.36 (which was never committed on
+its own) as f2e0e33, NOT pushed, **INSTALLED 2026-10-16 (restart 12:17:24). Install VERIFIED LIVE; the
+Reset-In path did NOT run (no refusal), so that check is STILL OWED.** Live, over HTTP, plugin log at DEBUG
+for the test, restored to WARN: `plugin_version` 1.0.37; `Build changed (1.0.36 -> 1.0.37): derived cache
+KEPT; genre cache KEPT`. Weekly Refresh (`item_id:7.0`, Dining Room, browse only) at 12:18:34: building row
+at once, following re-fetched (13, 1.1 s; its 12 h cache had lapsed), stats fan-out from cache (5 ms), map
+250 in 4.6 s with no refusal, 50 tracks (6 owned excluded), total 11.8 s; the list read back 50 tracks, a year
+on all 50, no artist or album twice. The build-changed catch-up tick fired at 12:20:25 (boot + `WARM_DELAY`)
+and every stage ended by 12:24:14: covers 82 downloaded, 896 already warm, 11 not cached (9 x 404 with no
+retry, 2 x 500 after one retry; a third 500 recovered on the retry), peak 8 in flight; `genres_lastfm_all` 141
+requested, 0 failed; `trending_tracks` cache-hit; `detail_main_ready` 1. Log since the restart: no
+`rate-limited`, no `chunk failed`, no CoverFetch, resize or Perl error. One MusicBrainz back-off at 12:24:22
+(LBF's queue, 5 s, as designed; Discography's own at 12:22:32, not the same window). **To provoke the
+Reset-In check:** a Weekly Refresh after the follower stats cache lapses (last filled 22:32 on 10-15, 24 h).
+The build: 57 entries, 758,656 bytes; the unzipped archive diffs identical to
+the tree, and `t_loads` (22), `t_recmetabackoff` (179) and `t_coverfetch` (85) pass against the extracted
+copy. `DEV_BUILD` 0, `RESET_CACHE_ON_BUILD` 0, no key version bumped: caches preserved. Code review of
+2026-10-16, finding 1 (Simon: "fix 1 & 7"): `API::_lbResetIn` takes a STATED `X-RateLimit-Reset-In` as it is
+on every attempt, and only the 2 s floor grows (1.0.36 doubled a stated reset on a second refusal and could
+drop a chunk that had room). One sub in `API.pm` plus comments; `_lbNoteLimit` untouched.
+`t_recmetabackoff.pl` 179, anti-tested 4 ways (195 after the second review, which changed only the suite and
+this ledger); all 40 suites exit 0. Full record:
+the `CODE REVIEW 2026-10-16` bullet in `getRecordingMetadata HAS NO 429 BACK-OFF`.
+
+**1.0.36** — built 2026-10-15 (zip sha 0232dff6), **INSTALLED 2026-10-16 (restart 23:59:35), committed to dev
+2026-10-16 in the 1.0.37 commit (never on its own), NOT pushed.
+CoverFetch VERIFIED LIVE (cold downloads and the retry path); the Reset-In live check is STILL OWED (no
+refusal occurred: the follower caches were warm).** The code review of 1.0.34
++ 1.0.35, its first three findings (Simon: Weekly Tracks only): the Weekly Tracks lookup now reads
+`X-RateLimit-Reset-In` off the error callback's THIRD argument (1.0.35 read the first and always waited the
+2 s floor); the shared `_lbNoteLimit` keeps the floor BY DECISION (§A2 `_lbNoteLimit TAKES THE FLOOR, BY
+DECISION`); CoverFetch's `$end` lets go of its watchdog (`$end HOLDS $watch`). Three code lines. Suites
+`t_recmetabackoff.pl` 166 (stub now LMS-shaped, §13) and `t_coverfetch.pl` 85 (§6g), on the tree AND the
+extracted zip, both anti-tested; every other suite identical to HEAD. `DEV_BUILD` 0, `RESET_CACHE_ON_BUILD`
+0, no key version bumped: caches preserved (nothing cached changes shape). Live check owed: a Weekly
+Tracks build meeting a spent window logs `backing off Xs (attempt 1)` with X the stated reset, not 2.0.
+Full record: the last bullet of `getRecordingMetadata HAS NO 429 BACK-OFF`.
+
+**1.0.35** — built 2026-10-15 (zip sha d9091b2d), **committed to dev (e0e4054), NOT pushed, INSTALLED +
+VERIFIED LIVE 2026-10-15 (the retry; the stated reset was never read, see 1.0.36), reviewed 2026-10-15.** One change on 1.0.34: the Weekly Tracks recording lookup (the album map and
+`$fillMeta`) follows ListenBrainz's 429 back-off, through an opt-in `wait_until` on `getRecordingMetadata`;
+every wait ends inside the follower fan-out's own 30 s. It reads the shared deadline and never writes it.
+Every other caller is unchanged. Suite `tools/t_recmetabackoff.pl`. Full record and the live check owed:
+`getRecordingMetadata HAS NO 429 BACK-OFF`. No cache bump: the cached Weekly Tracks list keeps its 2-day TTL.
+Its Refresh row rebuilds it at once, on the new code.
+
+**1.0.34** — built 2026-10-14, **INSTALLED + VERIFIED LIVE 2026-10-14** (no freeze: worst ping 0.49 s over
+59 cold downloads, was 11.3 s), **COMMITTED to dev 2026-10-15, NOT pushed, NOT reviewed.** Beside it, not a 1.0.34 defect:
+`getRecordingMetadata HAS NO 429 BACK-OFF` (found 2026-10-14; the shared-function fix was reverted
+2026-10-15 at Simon's call; a fix scoped to the Weekly Tracks caller is 1.0.35). Archive covers downloaded by
+`CoverFetch` over TLS 1.2 at front-500, the registration ungated, the warm asking for the unsized cover
+only. Full record: the section `## Cover downloads over TLS 1.2` near the top of this file.
 
 **1.0.0** — version-only bump 2026-09-15, code identical to 0.9.220 (committed as 76c1030). Major version for submission to the Lyrion official repo. **NOT installed, NOT reviewed.**
 `DEV_BUILD` set to **0 on `dev`** (2026-09-15, Simon) so this zip is the one `main` ships — it is
@@ -4850,8 +5414,13 @@ Three causes, and only the first was known:
 - **Rate limiting is now handled** (`_lbWait`/`_lbNoteLimit`/`_lbIsRateLimited`): measured
   30 requests per ~10s window, and the widened warm is 66 batches, so a 429 went from
   possible to certain. **A 429 is a retry, not a lost chunk** — the chunk stays at the head
-  of the queue, `X-RateLimit-Reset-In` is honoured, and the deadline is SHARED so
-  concurrent callers back off together.
+  of the queue, the wait is the floor (`LB_BACKOFF_MIN` 2 s × attempt; **NOT `X-RateLimit-Reset-In`,
+  which this line claimed until the code review of 2026-10-15:** `_lbNoteLimit` is handed the error
+  callback's FIRST argument, which carries no headers on a failure; LMS passes the `HTTP::Response`
+  as the THIRD. Kept as the floor BY DECISION, see §A2 `_lbNoteLimit TAKES THE FLOOR, BY DECISION`;
+  only the Weekly Tracks lookup's `_lbResetIn` reads the stated reset), and the deadline is SHARED so
+  concurrent callers back off together. (One deliberate read-only exception since 2026-10-15: the
+  Weekly Tracks recording lookup, see `getRecordingMetadata HAS NO 429 BACK-OFF`.)
 
 **MEASURED 2026-08-13 against the live API — don't re-derive:** the All Releases feed is
 **3,255 releases / 66 batches**; a batch is **0.23s median**, so the whole feed is **~16s
@@ -6654,9 +7223,11 @@ belongs in `handler`, before `SUPER::handler`. Fleet-wide rule — LBF, PFR and 
 - `follow_sort` — People You Follow list ordering: `date` (day dividers, newest first) or `recommender` (grouped by the follower who recommended each track); default `date`. Flipped in place by the inline toggle at the top of that list, not shown on the settings page (0.9.88; toggle label made state+hint "Sorted by … (tap for …)" in 0.9.91)
 - `prefer_library` — when building a Created-for-You playlist, use a track from the user's own LMS library (matched by MusicBrainz ID, then artist + title) before searching streaming services (default ON; see "Prefer local library")
 - `warm_covers` — pre-warm the image proxy for each feed's cover art during the daily background
-  warm (default ON). The proxy caches per SIZE SPEC, and the spec comes from the device, so without
-  this every new device/view pays ~1.5-2s per cover to Cover Art Archive. Off = no background
-  artwork traffic at all. See `Browse::_warmCovers` and the 0.9.174 fixes section
+  warm (default ON). The proxy caches per SIZE SPEC; since 1.0.34 the warm fills the one spec any
+  client asks for, the UNSIZED cover (Material 6.4.12+), so a row on screen is served from cache
+  instead of a ~2-8 s Cover Art Archive download. Off = no background artwork traffic at all (a cold
+  cover is then downloaded by `CoverFetch` when a device first asks). See `Browse::_warmCovers` and the
+  `## Cover downloads over TLS 1.2` section
 - `debug_log` — opt-in dedicated warm/resolve debug log (default OFF, 0.9.54). When on, `Plugin::dbg` appends the playlist warm/match timeline — incl. the per-playlist **library-match count** and scan-defers — to `lbf-debug.log` in the LMS log dir (`Slim::Utils::OSDetect::dirsFor('log')`, cachedir fallback), size-capped ~1 MB with one `.old` rotation. The same lines always also go to `server.log` at INFO. Turn on to diagnose a match/caching problem, off after.
 
 ### MuSpy Settings (own section, kept LAST — 0.9.81)
@@ -6747,8 +7318,14 @@ on top). The Playlists section is gated on `username` being set. See
 - Three icon files: `…Icon.svg` (source, all `#000`), `…Icon_svg.png` (install.xml ref + non-Material fallback), `…Icon.png` (generic fallback). The two PNGs must be **real transparent PNGs** — earlier they were JPEGs misnamed `.png` (opaque black blocks), which is why Manage Plugins went black. Regenerated via `qlmanage` → Pillow (luminance→alpha, centre, 8% pad).
 
 ### Image Proxy Caching
-- Registered via `Slim::Web::ImageProxy->registerHandler` matching `coverartarchive\.org`
-- Only active when LMS server pref `useLocalImageproxy` is enabled
+- Registered via `Slim::Web::ImageProxy->registerHandler` matching `coverartarchive\.org`, func
+  `CoverFetch::handler` (1.0.34): it downloads the cover itself over TLS 1.2 at front-500 and hands the
+  proxy a `file:` url, which the proxy resizes and caches
+- **UNGATED since 1.0.34** (was `if useLocalImageproxy` + a `getRightSize` probe): the unsized warm needs it,
+  since an unsized https request with no handler is answered with a 301 and nothing is cached
+- **Discography no longer registers this pattern** (since its 0.56.44, which moved to its own
+  `imageproxy/dsc/caa/<group>` route), so the old load-order clash (one handler per pattern,
+  `Tie::RegexpHash::add`) is gone
 - LMS caches CAA images locally, avoids repeated external fetches
 
 ### API

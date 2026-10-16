@@ -147,7 +147,7 @@ The sections below are in the order they appear on the settings page.
 | Prefer Tracks from My Library | **On** | Use your own copy (by MusicBrainz ID, then artist + title) before streaming — for Playlists and Don't Stop The Music |
 | MusicBrainz server | *(empty)* | Blank = auto-detect a musicbrainz-docker mirror on the same machine (port 5000), otherwise the public API. Or enter your mirror, e.g. `http://your-server:5000/ws/2/` (a bare host is assumed to be `http://`). Cover art still comes from the public Cover Art Archive |
 | Genre labels | **Automatic** | Where the genre shown next to each release (and used by the Genres filter row) comes from. **Automatic** = a local mirror if there is one, otherwise ListenBrainz; **Always use ListenBrainz**; or **Never look genres up**. Genres the feed itself carries are always shown |
-| Pre-load cover art | **On** | During the daily background warm, fetch each feed's cover art at the sizes the skin will ask for, so views open with artwork already cached. Off = no background artwork traffic |
+| Pre-load cover art | **On** | During the daily background warm, fetch each feed's cover art as Material shows it, so views open with artwork already cached. Off = no background artwork traffic |
 | Write a debug log | **Off** | Records the playlist warm/match activity to `lbf-debug.log` (next to the server log) — turn on only to troubleshoot a matching/caching issue |
 
 ### Blocked Artists
@@ -197,6 +197,7 @@ The last section on the page. It holds no settings — just the **Run connection
 - **Streaming matches** search each service by artist and confirm the album/track title locally, so something not on a service won't appear, and occasionally a close title may mismatch. When an album isn't found under the credited name, the plugin tries once more with the artist's other names — each member of a joint credit, and the artist's known aliases.
 - **MuSpy artwork:** MuSpy only tells us a release *group*, not a specific cover, so the **Only Releases with Artwork** filter can't screen its entries — and *upcoming* releases usually have no cover art yet, so some MuSpy rows may show a placeholder until artwork lands. This is expected.
 - **Tracklists** come from ListenBrainz for the release group, so occasionally a detail page shows the track list of another edition of the same album (a deluxe or regional version, say).
+- **Tip, if your server isn't on Windows:** turn on **Settings → Advanced → Performance → Artwork resizing → Use Lyrion Music Server resizing helper to resize artwork**. Every size a screen asks for is cut from a downloaded cover, and with the helper that resizing runs in a separate process instead of inside the server itself. The option isn't offered on Windows.
 - Optional integrations (streaming services, MAI) are auto-detected; missing ones just hide their UI.
 
 ---
