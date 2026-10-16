@@ -158,6 +158,11 @@ sub _download {
         my ($ref, $why) = @_;
         return if $ended++;
         eval { Slim::Utils::Timers::killSpecific($watch); 1 } if $watch;
+        # $end holds the timer, the timer's callback holds $end: a cycle Perl never
+        # collects, and killSpecific breaks only LMS's own reference, not ours. Let go
+        # of it here, on every exit (the 0.9.95 self-capture class). EV keeps a
+        # watcher alive through its own callback, so the watchdog path is safe too.
+        undef $watch;
         return _landed($job, $ref) if $ref;
         $why //= 'failed';
         if ($job->{attempts} < 2 && $why !~ /\b404\b/) {

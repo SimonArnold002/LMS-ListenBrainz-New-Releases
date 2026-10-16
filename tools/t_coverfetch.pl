@@ -381,6 +381,50 @@ guard(sub {
     ok(scalar(grep { /could not be answered/ } @WARN), 'and the die is logged');
 });
 
+# A finished download must not keep its watchdog. $end held the timer and the timer's
+# callback held $end, so every download leaked both (code review 2026-10-15). The stubs
+# here keep every request and timer, so each case drops them the way LMS does once a
+# download is over (the request object goes, cleanupTimers sweeps a dead timer), then
+# asks whether anything ELSE still holds each watchdog. Only $end could.
+section('6g. every way a download ends lets go of its watchdog (no reference cycle)');
+sub watchdogs { grep { abs($_->{in} - 150) < 0.5 } @TIMERS }
+sub held_after_drop {
+    require Scalar::Util;
+    my @weak = watchdogs();
+    Scalar::Util::weaken($_) for @weak;
+    @REQS = (); @TIMERS = ();
+    return scalar grep { defined } @weak;
+}
+guard(sub {
+    reset_all();
+    my $h = $CF->can('handler');
+    my @got;
+    $h->($REL, '', sub { push @got, $_[0] });
+    is_count(scalar(watchdogs()), 1, 'precondition: a download arms one watchdog');
+    answer($REQS[0]);
+    is_count(scalar(@got), 1, 'precondition: the cover is answered');
+    is_count(held_after_drop(), 0, 'an answered download: nothing holds its watchdog');
+
+    reset_all();
+    @got = ();
+    $h->($REL, '', sub { push @got, $_[0] });
+    refuse($REQS[0], '500 Internal Server Error');
+    fire(2);
+    refuse($REQS[1], '500 Internal Server Error');
+    is_count(scalar(@got), 1, 'precondition: two failures answer the waiter');
+    is_count(scalar(watchdogs()), 2, 'precondition: one watchdog per attempt');
+    is_count(held_after_drop(), 0, 'a failed download and its retry: nothing holds either watchdog');
+
+    reset_all();
+    @got = ();
+    $h->($REL, '', sub { push @got, $_[0] });
+    fire(150);
+    fire(2);
+    fire(150);
+    is_count(scalar(@got), 1, 'precondition: two silences answer the waiter');
+    is_count(held_after_drop(), 0, 'a download ended by its watchdog: nothing holds it');
+});
+
 # ---------------------------------------------------------------------------
 section('7. a clean slate after an answer; init clears leftovers only');
 guard(sub {

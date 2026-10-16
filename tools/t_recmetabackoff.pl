@@ -25,6 +25,17 @@
 #     build can run is unchanged: the building flag, the resolve and the warm chain
 #     see nothing new (§6, §11).
 #
+# THE CALLBACK SHAPE (code review 2026-10-15). LMS calls an error callback with
+# ($self, $error, HTTP::Response), and a 429's X-RateLimit-Reset-In is only on the
+# third. 1.0.35 read it off $self, so the lookup always waited the 2 s floor; this
+# suite's stub had the same mistake and passed. The stub now calls back as LMS does.
+# The SHARED deadline (_lbNoteLimit) stays the floor by decision, Simon 2026-10-15
+# "Weekly Tracks only": §13 pins every shared caller at 2 s then 4 s.
+#
+# A STATED RESET IS NOT GROWN (code review 2026-10-16). 1.0.36 multiplied it by the
+# attempt, so a second 429 stating 4 s waited 8 s and a chunk with room for the real
+# wait was dropped. Only the floor grows now: §6(e), §7 and §10.
+#
 # BEHAVIOURAL. The real API.pm runs against stub LMS modules, a suspending HTTP stub,
 # recorded timers and a FAKE CLOCK (both Time::HiRes::time and CORE time). §11 lifts
 # the real _resolveTrending, _fanFollowers and _activeFollowers out of Browse.pm and
@@ -169,22 +180,26 @@ sub new { bless {}, 'Slim::Utils::Cache::Obj' }
 EOF
 
 # Suspends every request; the test answers each one — 200 with a body, 429 with a
-# Reset-In header, or a plain failure — the way LMS calls back.
+# Reset-In header, or a plain failure — THE WAY LMS 9.1 CALLS BACK, which this stub
+# got wrong until the 2026-10-15 review: SimpleAsyncHTTP::onError sets ->error and
+# calls ecb->($self, $error, $http->response). ->code and ->headers are set only in
+# onBody, on a success, so on a 429 they are EMPTY on $self and the status and the
+# X-RateLimit-Reset-In header ride on the HTTP::Response, the THIRD argument. The old
+# stub put them on $self, a shape LMS never produces, and §3/§7 passed against a lookup
+# that always waited the 2 s floor live.
 stubfile('Slim/Networking/SimpleAsyncHTTP.pm', <<'EOF');
 package Slim::Networking::SimpleAsyncHTTP;
-sub new { my ($c, $ok, $err, $opt) = @_; bless { ok => $ok, err => $err, _hdr => {} }, $c }
+sub new { my ($c, $ok, $err, $opt) = @_; bless { ok => $ok, err => $err }, $c }
 sub content { $_[0]{_body} }
 sub code    { $_[0]{_code} }
 sub error   { $_[0]{_error} }
-sub headers { bless { h => $_[0]{_hdr} }, 'T::Headers' }
+sub headers { $_[0]{_headers} }   # undef until a success, as in LMS
 sub get {
     my ($self, $url, @h) = @_;
     push @main::REQUESTS, { url => $url, obj => $self, answered => 0, at => $main::NOW };
     return 1;
 }
 sub post { my $s = shift; $s->get(@_) }
-package T::Headers;
-sub header { $_[0]{h}{ $_[1] } }
 1;
 EOF
 
@@ -240,6 +255,9 @@ system('mkdir', '-p', "$stub/Plugins/ListenBrainzFreshReleases") == 0 or die;
 system('cp', $API, "$stub/Plugins/ListenBrainzFreshReleases/API.pm") == 0 or die;
 system('cp', "$ROOT/ListenBrainzFreshReleases/DB.pm",
              "$stub/Plugins/ListenBrainzFreshReleases/DB.pm") == 0 or die;
+# getTracklist (§13) coalesces through the real SingleFlight.
+system('cp', "$ROOT/ListenBrainzFreshReleases/SingleFlight.pm",
+             "$stub/Plugins/ListenBrainzFreshReleases/SingleFlight.pm") == 0 or die;
 unshift @INC, $stub;
 
 require Plugins::ListenBrainzFreshReleases::DB;
@@ -295,13 +313,18 @@ sub url_mbids {
 sub open_reqs { grep { !$_->{answered} } @REQUESTS }
 sub sent      { scalar @REQUESTS }
 sub sends_of  { my ($url) = @_; scalar grep { $_->{url} eq $url } @REQUESTS }
-sub deadline_429 {
+# The HTTP::Response a 429 arrives with (the error callback's third argument).
+sub response_429 {
     my ($resetIn) = @_;
-    my $r = Slim::Networking::SimpleAsyncHTTP->new(sub {}, sub {});
-    $r->{_code} = 429;
-    $r->{_hdr}{'X-RateLimit-Reset-In'} = $resetIn if defined $resetIn;
-    return $r;
+    require HTTP::Response;
+    return HTTP::Response->new(429, 'TOO MANY REQUESTS',
+        [ defined $resetIn ? ('X-RateLimit-Reset-In' => $resetIn) : () ]);
 }
+# A PRECONDITION, not a production input: "a shared deadline of N seconds is in
+# force", set by handing _lbNoteLimit the response directly. Its real callers hand it
+# the async object and so only ever set the floor, 2 s then 4 s (§13); the window logic
+# these sections test does not care who set the deadline, or how long it is.
+sub deadline_429 { return response_429(@_) }
 
 sub answer_ok {
     my ($r) = @_;
@@ -318,18 +341,20 @@ sub answer_ok {
 sub answer_429 {
     my ($r, $resetIn) = @_;
     die "no such request to answer (it was never sent)\n" unless ref $r eq 'HASH' && $r->{obj};
-    $r->{obj}{_code}  = 429;
-    $r->{obj}{_error} = '429 TOO MANY REQUESTS';
-    $r->{obj}{_hdr}{'X-RateLimit-Reset-In'} = $resetIn if defined $resetIn;
+    # Async::HTTP: a non-2xx is _http_error($response->status_line), so the error
+    # string is the status line; $self->code and ->headers stay empty.
+    my $res = response_429($resetIn);
+    $r->{obj}{_error} = $res->status_line;
     $r->{answered} = 1;
-    $r->{obj}{err}->($r->{obj}, $r->{obj}{_error});
+    $r->{obj}{err}->($r->{obj}, $r->{obj}{_error}, $res);
 }
 sub answer_fail {
     my ($r, $err) = @_;
     die "no such request to answer (it was never sent)\n" unless ref $r eq 'HASH' && $r->{obj};
     $r->{obj}{_error} = $err;
     $r->{answered} = 1;
-    $r->{obj}{err}->($r->{obj}, $err);
+    # A timeout or a socket error: no headers were ever read, so no response.
+    $r->{obj}{err}->($r->{obj}, $err, undef);
 }
 
 # Fire the EARLIEST timer, moving the clock to its due time first, as the LMS loop
@@ -471,7 +496,7 @@ run_section '6. THE WINDOW BOUNDS EVERY WAIT; past it, behaviour is as without o
     answer_ok($REQUESTS[1]);
     is($done, 1, 'onDone fires once');
 
-    # (b) The first retry fits, the second (twice as long) does not.
+    # (b) The first retry fits, the second (a longer stated reset) does not.
     reset_world();
     $done = 0;
     my $until = $NOW + 10;
@@ -480,9 +505,29 @@ run_section '6. THE WINDOW BOUNDS EVERY WAIT; past it, behaviour is as without o
     is(scalar(@TIMERS), 1, 'a 4 s wait inside a 10 s window is taken');
     fire_next();
     is(sent(), 2, 'the chunk is sent again');
-    answer_429($REQUESTS[1], 4);            # attempt 2 would wait 8 s: 4 + 8 > 10
-    is(scalar(@TIMERS), 0, 'the 8 s second wait would end past the window: not taken');
+    answer_429($REQUESTS[1], 7);            # attempt 2 states 7 s: 4 + 7 > 10
+    is(scalar(@TIMERS), 0, 'the 7 s second wait would end past the window: not taken');
     is($done, 1, 'onDone fires once');
+    ok($NOW <= $until, 'the clock never passed the window');
+
+    # (e) THE 2026-10-16 REVIEW CASE: a second refusal stating the same reset FITS, and
+    # is taken. 1.0.36 grew the stated reset by the attempt (4 s became 8 s, 4 + 8 > 10)
+    # and dropped a chunk the real wait had room for.
+    reset_world();
+    my $meta;
+    ($done, $meta) = (0, undef);
+    $until = $NOW + 10;
+    $api->getRecordingMetadata(mbids(10), sub { $done++; $meta = shift }, wait_until => $until);
+    answer_429($REQUESTS[0], 4);
+    fire_next();
+    answer_429($REQUESTS[1], 4);
+    is(scalar(@TIMERS), 1, 'a second 429 stating 4 s at +4 s: 4 + 4 fits a 10 s window, so it is taken');
+    ok(near(next_due(), 4), 'and it waits the stated 4 s, not 8 s');
+    fire_next();
+    is(sent(), 3, 'the chunk is sent a third time');
+    answer_ok($REQUESTS[2]) if $REQUESTS[2];
+    is($done, 1, 'onDone fires once');
+    is(scalar(keys %{ $meta || {} }), 10, 'nothing is lost');
     ok($NOW <= $until, 'the clock never passed the window');
 
     # (c) Another caller's deadline that ends past the window: send, as without one.
@@ -509,27 +554,34 @@ run_section '6. THE WINDOW BOUNDS EVERY WAIT; past it, behaviour is as without o
 };
 
 # ---------------------------------------------------------------------------
-run_section '7. WINDOW: the retry is bounded, grows, and the next chunk still runs', sub {
-    reset_world();
-    my ($done, $meta) = (0, undef);
-    $api->getRecordingMetadata(mbids(60), sub { $done++; $meta = shift }, wait_until => $NOW + 1000);
-    my $first = $REQUESTS[0]{url};
-    my @waits;
-    for (1 .. 10) {    # a loop guard: the unbounded-retry mutant never stops
-        my ($r) = open_reqs() or last;
-        last unless $r->{url} eq $first;
-        answer_429($r, 4);
-        last unless @TIMERS;
-        push @waits, fire_next();
+run_section '7. WINDOW: the retry is bounded, carries its attempt, and the next chunk still runs', sub {
+    # Refused every time with a stated reset, then every time with none: the stated
+    # reset is waited as it is on each attempt, the floor grows with the attempt.
+    for my $case ([ 4, [ 4, 4 ], 'the stated reset again (4 s), not grown' ],
+                  [ undef, [ 2, 4 ], 'the floor grown by the attempt (2 s, then 4 s)' ]) {
+        my ($reset, $want, $what) = @$case;
+        my $tag = defined $reset ? "Reset-In $reset" : 'no Reset-In';
+        reset_world();
+        my ($done, $meta) = (0, undef);
+        $api->getRecordingMetadata(mbids(60), sub { $done++; $meta = shift }, wait_until => $NOW + 1000);
+        my $first = $REQUESTS[0]{url};
+        my @waits;
+        for (1 .. 10) {    # a loop guard: the unbounded-retry mutant never stops
+            my ($r) = open_reqs() or last;
+            last unless $r->{url} eq $first;
+            answer_429($r, $reset);
+            last unless @TIMERS;
+            push @waits, fire_next();
+        }
+        is(sends_of($first), $RETRY_MAX, "$tag: a chunk refused every time is sent LB_RETRY_MAX ($RETRY_MAX) times, then given up");
+        ok(near($waits[0], $want->[0]), "$tag: first wait $want->[0] s");
+        ok(near($waits[1], $want->[1]), "$tag: second wait is $what");
+        my ($next) = open_reqs();
+        ok(scalar(defined $next && $next->{url} ne $first), "$tag: the following chunk is sent after the give-up");
+        answer_ok($next) if $next;
+        is($done, 1, "$tag: onDone fires exactly once (onDone-always)");
+        is(scalar(keys %{ $meta || {} }), 10, "$tag: the answered chunk is in the result, the abandoned one is not");
     }
-    is(sends_of($first), $RETRY_MAX, "a chunk refused every time is sent LB_RETRY_MAX ($RETRY_MAX) times, then given up");
-    ok(near($waits[0], 4), 'first wait = Reset-In (4 s)');
-    ok(near($waits[1], 8), 'second wait doubles (attempt 2: 8 s): the attempt count is carried');
-    my ($next) = open_reqs();
-    ok(scalar(defined $next && $next->{url} ne $first), 'the following chunk is sent after the give-up');
-    answer_ok($next) if $next;
-    is($done, 1, 'onDone fires exactly once (onDone-always)');
-    is(scalar(keys %{ $meta || {} }), 10, 'the answered chunk is in the result, the abandoned one is not');
 };
 
 # ---------------------------------------------------------------------------
@@ -563,20 +615,43 @@ run_section '9. WINDOW: a given-up chunk writes nothing and keeps the old fallba
 };
 
 # ---------------------------------------------------------------------------
-run_section '10. _lbResetIn IS _lbNoteLimit\'s ARITHMETIC, WITHOUT THE WRITE', sub {
+# Since the 2026-10-16 review: the FLOOR is still _lbNoteLimit's arithmetic, pinned
+# equal on the same input; a STATED reset is taken as it is on every attempt (capped),
+# where _lbNoteLimit, untouched by decision, still grows whatever it reads.
+run_section '10. _lbResetIn: _lbNoteLimit\'s FLOOR, A STATED RESET AS IT IS, NOTHING WRITTEN', sub {
     ok(scalar(ref $lbResetIn eq 'CODE'), '_lbResetIn exists');
     return unless ref $lbResetIn eq 'CODE';
-    for my $reset (undef, 'junk', 0, 1, 3, 7.5, 9999) {
+    my $cap = $api->LB_BACKOFF_CAP;
+    for my $reset (undef, 'junk', 0) {
         for my $attempt (1, 2, 3) {
             reset_world();
-            my $mine = $lbResetIn->(deadline_429($reset), $attempt);
+            my $mine = $lbResetIn->(response_429($reset), $attempt);
             my $kept = $lbWait->();
-            my $theirs = $lbNote->(deadline_429($reset), $attempt);
+            my $theirs = $lbNote->(response_429($reset), $attempt);
             my $label = 'Reset-In ' . ($reset // 'absent') . ", attempt $attempt";
-            ok(scalar(defined $mine && near($mine, $theirs)), "$label: the same seconds as _lbNoteLimit ($theirs)");
+            ok(scalar(defined $mine && near($mine, $theirs)), "$label: the floor, the same seconds as _lbNoteLimit ($theirs)");
             ok(scalar($kept == 0), "$label: and nothing recorded");
         }
     }
+    for my $reset (1, 3, 7.5, 9999) {
+        my $want = $reset > $cap ? $cap : $reset;
+        for my $attempt (1, 2, 3) {
+            reset_world();
+            my $mine = $lbResetIn->(response_429($reset), $attempt);
+            my $label = "Reset-In $reset, attempt $attempt";
+            ok(near($mine, $want), "$label: $want s, the stated reset as it is" . ($reset > $cap ? ' (capped)' : ''));
+            ok(scalar($lbWait->() == 0), "$label: and nothing recorded");
+        }
+    }
+    # CONTROL: the shared function was not touched. Its callers never reach this branch
+    # (§13: they hand it no headers); the pin is that its arithmetic did not move.
+    reset_world();
+    ok(near($lbNote->(response_429(7), 2), 14), 'control: _lbNoteLimit still grows what it reads (7 s, attempt 2: 14 s)');
+    # A timeout reaches the error callback with no response at all.
+    reset_world();
+    ok(near($lbResetIn->(undef, 1), 2), 'no response (a timeout): the floor, 2 s');
+    ok(near($lbResetIn->(undef, 2), 4), 'no response, attempt 2: 4 s');
+    is($lbWait->(), 0, 'and nothing recorded');
 };
 
 # ---------------------------------------------------------------------------
@@ -775,6 +850,56 @@ run_section '12. NO OTHER CALLER PASSES A WINDOW', sub {
     is($winB, 2, 'and no other call in Browse.pm passes one (' . ($allB - $inRt) . ' other calls)');
     my $dstm = slurp($DSTM);
     ok(scalar($dstm =~ /getRecordingMetadata\(/ && $dstm !~ /wait_until/), 'DSTM\'s Recommended pool passes no window');
+};
+
+# ---------------------------------------------------------------------------
+# THE SHARED CALLERS KEEP TODAY'S TIMING (Simon, 2026-10-15: Weekly Tracks only). They
+# hand _lbNoteLimit the error callback's FIRST argument, which carries no headers on a
+# 429, so the shared deadline is the floor, 2 s then 4 s, whatever the server states.
+# Honouring the reset there would lengthen the wait of every ListenBrainz caller, the
+# release detail page's tracklist (DETAIL_TIMEOUT 10 s) among them. Driven on the real
+# LMS callback shape with a Reset-In of 7 s that the floor must IGNORE; the control at
+# the end proves the same 429 does carry the 7 s to the one caller that reads it.
+run_section '13. THE SHARED CALLERS KEEP THE FLOOR: 2 s then 4 s, whatever Reset-In says', sub {
+    my $RG = '11111111-2222-3333-4444-555555555555';
+    my @callers = (
+        [ 'getReleaseGroupMetadata (genre fill)', qr{/metadata/release_group/\?inc=release_group%20tag},
+          sub { $api->getReleaseGroupMetadata([$RG], $_[0]) } ],
+        [ 'getUserTopRecordings (follower stats)', qr{/stats/user/},
+          sub { my $cb = $_[0]; $api->getUserTopRecordings('someone', onDone => sub { $cb->() }) } ],
+        [ 'getTracklist (album tracklist)', qr{/metadata/release_group/\?inc=recording},
+          sub { my $cb = $_[0]; $api->getTracklist($RG, '', sub { $cb->() }, sub { $cb->() }) } ],
+    );
+    for my $c (@callers) {
+        my ($name, $re, $start) = @$c;
+        reset_world();
+        my $done = 0;
+        $start->(sub { $done++ });
+        my @mine = grep { $_->{url} =~ $re } open_reqs();
+        is(scalar(@mine), 1, "$name: one request out");
+        next unless @mine;
+        answer_429($mine[0], 7);
+        ok(near($lbWait->(), 2), "$name: a 429 stating 7 s sets the shared deadline to the 2 s floor");
+        ok(near(next_due(), 2), "$name: and its retry is armed 2 s out");
+        fire_next();
+        my @again = grep { $_->{url} =~ $re } open_reqs();
+        is(scalar(@again), 1, "$name: the retry goes out");
+        next unless @again;
+        answer_429($again[0], 7);
+        ok(near($lbWait->(), 4), "$name: a second 429 stating 7 s: 4 s (the floor grown by the attempt)");
+        fire_next();
+        my @third = grep { $_->{url} =~ $re } open_reqs();
+        is(scalar(@third), 1, "$name: the third attempt goes out");
+        answer_429($third[0], 7) if @third;
+        is($done, 1, "$name: after LB_RETRY_MAX attempts it gives up and calls back once");
+    }
+
+    # CONTROL: the same 429, on the same shape, reaches the one caller that reads it.
+    reset_world();
+    $api->getRecordingMetadata(mbids(10), sub {}, wait_until => $NOW + 30);
+    answer_429($REQUESTS[0], 7);
+    ok(near(next_due(), 7), 'control: the Weekly Tracks lookup, on the same 429, waits the stated 7 s');
+    is($lbWait->(), 0, 'control: and still writes no shared deadline');
 };
 
 printf "\n%s\nTALLY: %d passed, %d failed.\n", '=' x 74, $pass, $fail;

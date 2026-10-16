@@ -2216,7 +2216,8 @@ sub getRecordingMetadata {
     # With a window, the call follows ListenBrainz's back-off up to that moment and no
     # further. It waits out the shared deadline the other ListenBrainz callers set
     # (_lbWait), and a chunk refused with a 429 is sent again after the server's stated
-    # reset (_lbResetIn: _lbNoteLimit's arithmetic), up to LB_RETRY_MAX. A wait that would
+    # reset (_lbResetIn, reading X-RateLimit-Reset-In off the HTTP::Response LMS passes
+    # as the error callback's third argument), up to LB_RETRY_MAX. A wait that would
     # end past the window is not taken: the chunk is then sent, or dropped, exactly as
     # without one.
     #
@@ -2304,12 +2305,16 @@ sub getRecordingMetadata {
             },
             # A failed chunk shouldn't sink the rest — log and continue with what we have.
             sub {
-                my $resp = shift;
+                # ALL THREE ARGUMENTS. LMS calls back ($self, $error, $http->response): the
+                # 429's headers are on the HTTP::Response, the THIRD, never on $self, which
+                # SimpleAsyncHTTP fills only on a success (onBody). 1.0.35 read the reset off
+                # $self and so always waited the floor (Discography §A3 logs the same mistake).
+                my ($resp, undef, $res) = @_;
                 # wait_until only: a 429 is a chunk not yet tried. It is sent again after
                 # the stated reset when that wait ends inside the window. LB_RETRY_MAX()
                 # with parens: the constant is declared further down this file.
                 if (defined $until && _lbIsRateLimited($resp) && $attempt < LB_RETRY_MAX()) {
-                    my $in = _lbResetIn($resp, $attempt);
+                    my $in = _lbResetIn($res, $attempt);
                     if (Time::HiRes::time() + $in <= $until) {
                         $log->info(sprintf('Recording metadata rate-limited — backing off %.1fs (attempt %d)',
                                            $in, $attempt)) if $log->is_info;
@@ -2428,6 +2433,8 @@ sub _mergeRecordingMetadata {
 # ONE DELIBERATE EXCEPTION: getRecordingMetadata's `wait_until` caller (the Weekly
 # Tracks lookup) READS the deadline but never writes it (_lbResetIn, not
 # _lbNoteLimit), so its refusals cannot make these callers wait. See that sub.
+# The deadline itself is the floor (2 s, then 4 s), not the server's stated reset:
+# see _lbNoteLimit.
 # ---------------------------------------------------------------------------
 use constant LB_RETRY_MAX     => 3;    # attempts per chunk, then give up as before
 use constant LB_BACKOFF_MIN   => 2;    # floor when the server states no reset time
@@ -2440,9 +2447,20 @@ sub _lbWait {
     return $_lbBusyUntil > $now ? ($_lbBusyUntil - $now) : 0;
 }
 
-# Record a rate-limit deadline from a 429. `X-RateLimit-Reset-In` is seconds until
-# the window rolls; when it is missing or nonsense, fall back to the floor rather
-# than retrying immediately into the same wall.
+# Record a rate-limit deadline from a 429: the floor (LB_BACKOFF_MIN), grown by the
+# attempt, so 2 s then 4 s.
+#
+# IT DOES NOT HONOUR X-RateLimit-Reset-In, AND THAT IS NOW A DECISION (Simon,
+# 2026-10-15). Its three callers hand it the error callback's FIRST argument, the
+# SimpleAsyncHTTP object, which carries no headers on a failure (LMS puts them on the
+# HTTP::Response, the third), so the header read below always finds nothing. Passing
+# the response would make this SHARED deadline the real reset, up to 10 s and 20 s
+# on a second refusal, and every ListenBrainz caller waits on it: the release detail
+# page's tracklist among them, under a 10 s DETAIL_TIMEOUT. Only the Weekly Tracks
+# lookup follows the stated reset (_lbResetIn), inside its own window. The read is
+# left as it is: changing it would change the shared timing. _lbResetIn shares only
+# the FLOOR with it since 2026-10-16 (it takes a stated reset ungrown; see that sub);
+# tools/t_recmetabackoff.pl §13 pins each caller's timing on the real LMS callback.
 sub _lbNoteLimit {
     my ($resp, $attempt) = @_;
     my $in;
@@ -2470,19 +2488,31 @@ sub _lbIsRateLimited {
     return $err =~ /\b429\b|too many requests/i ? 1 : 0;
 }
 
-# The back-off _lbNoteLimit would take for this refusal, WITHOUT recording it in the
-# shared deadline. For getRecordingMetadata's wait_until caller (the Weekly Tracks
-# lookup), which follows the back-off without making the other callers wait on a
-# refusal only it met. The same arithmetic as _lbNoteLimit, left untouched beside it;
-# tools/t_recmetabackoff.pl pins the two equal, so they cannot drift apart unseen.
+# The back-off for this refusal, WITHOUT recording it in the shared deadline. For
+# getRecordingMetadata's wait_until caller (the Weekly Tracks lookup), which follows
+# the back-off without making the other callers wait on a refusal only it met.
+# $resp is the HTTP::Response, the error callback's THIRD argument, so the server's
+# stated reset IS read here; undef (a timeout has none) takes the floor.
+#
+# A STATED RESET IS TAKEN AS IT IS, ON EVERY ATTEMPT; ONLY THE FLOOR GROWS (code review
+# 2026-10-16). X-RateLimit-Reset-In is the seconds until ListenBrainz's window rolls,
+# so once it has passed a fresh window is open, and a second refusal states that
+# window's reset afresh. Growing it by the attempt waited out a window already open:
+# a second 429 stating 9 s waited 18 s, which could end past the fan-out window, so
+# the chunk was dropped where 9 s would have fitted. The floor is a guess with nothing
+# stated, so it still grows (2 s, then 4 s). _lbNoteLimit keeps its own arithmetic,
+# by decision (its callers only ever reach its floor); tools/t_recmetabackoff.pl §10
+# pins the floor equal to it and a stated reset unchanged across attempts.
 sub _lbResetIn {
     my ($resp, $attempt) = @_;
     my $in;
     if (ref $resp && $resp->can('headers')) {
         $in = eval { $resp->headers->header('X-RateLimit-Reset-In') };
     }
-    $in = LB_BACKOFF_MIN unless defined $in && $in =~ /^\d+(?:\.\d+)?$/ && $in > 0;
-    $in *= $attempt if $attempt && $attempt > 1;
+    unless (defined $in && $in =~ /^\d+(?:\.\d+)?$/ && $in > 0) {
+        $in = LB_BACKOFF_MIN;
+        $in *= $attempt if $attempt && $attempt > 1;
+    }
     $in = LB_BACKOFF_CAP if $in > LB_BACKOFF_CAP;
     return $in;
 }
