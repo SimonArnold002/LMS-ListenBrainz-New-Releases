@@ -41,12 +41,14 @@ built. If this section is still here after that work ships, or the plan changes,
   concurrency, `coverstats`, `t_coverfetch.pl` and `t_coverwarm.pl`.
 - **Not chosen (2026-10-16):** a device-side failure memo, and dropping the retry (it rescued 1 of 6 retried
   covers in the last ~23 h of log: `57d27fc9`, now cached at 500×500).
-- **Also still owed from 1.0.36:** the Reset-In live check (Current Version).
-- **Read before designing: the code review of 2026-10-16, findings 2-4** (the `CODE REVIEW 2026-10-16` bullet
+- **Also still owed (1.0.36 + 1.0.37, installed):** the Reset-In live check, now including a second refusal
+  waiting the stated reset, not double (Current Version).
+- **Read before designing: the code review of 2026-10-16, findings 2-6** (the `CODE REVIEW 2026-10-16` bullet
   in `getRecordingMetadata HAS NO 429 BACK-OFF`). All touch this code and none is decided: the warm's 30 s
-  loopback timeout against CoverFetch's ~62 s download, `_heldFile` not extending a file's life, and the
-  option of the warm writing straight into the proxy cache, as Discography's `_warm` does, which would take
-  the warm off the handler and so remove the trap above.
+  loopback timeout against CoverFetch's ~62 s download, `_heldFile` not extending a file's life, the option
+  of the warm writing straight into the proxy cache, as Discography's `_warm` does, which would take the warm
+  off the handler and so remove the trap above, a cold size cut from the cached unsized cover, and the dead
+  per-group code in `_coverLaunch`.
 
 ## Cache priority refactor — working tree, 2026-09-08
 
@@ -576,7 +578,8 @@ REVERTED 2026-10-15 at Simon's call; a fix SCOPED TO THE WEEKLY TRACKS CALLER is
     deliberately, so their code path does not move.
   - **The shared deadline is READ, never WRITTEN — a deliberate exception to "back off together", NOT A
     FINDING.** `_lbResetIn` is `_lbNoteLimit`'s arithmetic without the write (pinned equal for 21 inputs; since the code review of
-    2026-10-16 equal on the FLOOR only, a stated reset is no longer grown by the attempt);
+    2026-10-16 equal on the FLOOR and on the header PARSE at attempt 1, a stated reset is no longer grown by
+    the attempt);
     `_lbNoteLimit` and `_lbWait` are byte-identical to 1.0.34. Writing it would make the genre fill (whose
     warm can run beside this build), the follower stats and the album tracklist wait on a refusal only this
     lookup met. Do not "fix" this lookup to write the deadline. The API.pm rate-limit header says so too.
@@ -686,8 +689,9 @@ REVERTED 2026-10-15 at Simon's call; a fix SCOPED TO THE WEEKLY TRACKS CALLER is
       writer); the pre-9.0 no-callback branch is unreachable (`minVersion` 9.0.0).
   - **CODE REVIEW 2026-10-16 (`origin/dev..HEAD` = 17b5951, e0e4054, e971b29, plus the uncommitted 1.0.36
     tree). Seven findings; Simon chose "fix 1 & 7" the same day. Finding 1 FIXED, BUILT as 1.0.37 (sha
-    49a4d286), committed to dev, NOT installed yet (the installed 1.0.36 has the old arithmetic).** The fix code below is new and open
-    to review; this entry closes the defects as described, it suppresses nothing.
+    49a4d286), committed to dev as f2e0e33, INSTALLED 2026-10-16 12:17, install VERIFIED LIVE, the Reset-In
+    path not yet run live (no refusal); then reviewed on its own, see the second review below.** The fix code
+    below is new and open to review; this entry closes the defects as described, it suppresses nothing.
     1. **`_lbResetIn` GREW A STATED RESET BY THE ATTEMPT — FIXED.** Introduced by 1.0.36's own fix: once the
        header was read, the × attempt growth meant for the floor applied to the server's exact reset, so a
        second 429 stating 9 s waited 18 s, could end past `$mapBy`, and the chunk was dropped where the real
@@ -718,15 +722,42 @@ REVERTED 2026-10-15 at Simon's call; a fix SCOPED TO THE WEEKLY TRACKS CALLER is
        (`Slim::Utils::ImageResizer`). A hand-off just before the `FILE_TTL` unlink can find the file gone:
        `Artwork resize ... failed`, the placeholder for that cover once, a re-download on the next draw.
        Narrow window. Remedy proposed, UNTESTED: push the unlink back each time the file is handed out.
-    4. **Design input for the HOLD_MAX session, NOT defects, no decision:** (a) the warm writing renditions
-       straight into the proxy cache, as Discography's `Covers.pm` `_warm` does
-       (`Slim::Utils::ImageResizer->resize` with the proxy cache): the handler then sees device requests only,
-       which answers the NEXT SESSION section's trap and removes finding 2 (already a "carry-over idea, NOT
-       agreed" in the slow-artwork investigation); (b) a cold size cut from the proxy's cached UNSIZED cover
-       instead of a re-download (unverified: the cache entry's shape was not checked); (c) `_coverLaunch`'s
-       per-group completion does nothing with one spec (goes with (a)).
+    4-6. **Design input for the HOLD_MAX session, NOT defects, no decision** (numbered as Simon saw them):
+       **4.** the warm writing renditions straight into the proxy cache, as Discography's `Covers.pm` `_warm`
+       does (`Slim::Utils::ImageResizer->resize` with the proxy cache): the handler then sees device requests
+       only, which answers the NEXT SESSION section's trap and removes finding 2 (already a "carry-over idea,
+       NOT agreed" in the slow-artwork investigation). **5.** a cold size cut from the proxy's cached UNSIZED
+       cover instead of a re-download (unverified: the cache entry's shape was not checked). **6.**
+       `_coverLaunch`'s per-group completion does nothing with one spec (goes with 4).
     7. **Stale install states in this ledger — FIXED:** the index rows for slow artwork and for
        `getRecordingMetadata`, and §B `SLOW ARTWORK`, still said 1.0.34 / 1.0.36 "built, not installed".
+  - **SECOND REVIEW 2026-10-16: the 1.0.37 change ON ITS OWN** (Simon: "review it first" before the push).
+    The delta was separated from 1.0.36 in the scratchpad (the 1.0.36 files rebuilt from the edits and checked:
+    the rebuilt suite gives 166 on the rebuilt code, the recorded count). **No defect in the new `_lbResetIn`
+    arithmetic.** Premise checked by the review: ListenBrainz's limiter (brainzutils) is a FIXED window and
+    states the reset as `reset - int(now)`, never less than the real time left, so waiting the stated reset
+    always lands in a fresh window. Six findings:
+    1. **A chunk refused on its LAST allowed retry is dropped and the next chunk goes straight out into the
+       window that refused it — Raised, OPEN, no decision. Pre-dates 1.0.37 (the 1.0.35 caller).** The lookup
+       never writes the shared deadline (deliberate, 1.0.35), so after `LB_RETRY_MAX` the next chunk's
+       `_lbWait()` reads 0. Cost: one extra refused request per give-up, then that chunk backs off as normal;
+       §7 pins the immediate send. 1.0.37 makes a third in-window refusal a little more reachable (the second
+       wait no longer doubles).
+    2. **Stale install state for 1.0.37 — FIXED** (the index row, this round's header, the NEXT SESSION
+       pointer).
+    3. **`ref $resp && $resp->can('headers')` would die on an UNBLESSED ref — CLEARED, no writer.** LMS 9.1
+       `SimpleAsyncHTTP::onError` hands the error callback an `HTTP::Response` or undef, never a plain ref, and
+       nothing else calls it. The same line is in `_lbNoteLimit`, unchanged. Re-raise only with a caller that
+       passes something else.
+    4. **The header PARSE was no longer pinned shared — FIXED (suite).** The read is still written out in both
+       subs, and the new §10 compared them on the floor only, so a regex loosened in one copy passed. §10 now
+       compares both at attempt 1 (where nothing grows) on 16 header values, messy ones included (`'4 '`,
+       `' 7'`, `'+4'`, `'-3'`, `'1e3'`, `''` ...). Anti-test: `_lbResetIn`'s regex loosened alone, 3 red, only
+       there.
+    5. **Findings 5 and 6 of the first round were not labelled — FIXED** (4-6 above).
+    6. **`my $meta` re-declared in §6(e), a compile warning on every run — FIXED.**
+    Suite 179 → **195**, no warnings; the four earlier mutants still red (11, 8, 4, 1); all 40 suites exit 0.
+    Plugin code unchanged by this round, so no rebuild: 1.0.37 as installed.
 
 ## Slow artwork / server freezes — investigation 2026-09-21 (NO code changed, fix NOT designed)
 
@@ -1423,7 +1454,7 @@ because line numbers rot on the next edit.
 | 1.0.3 review — THREE findings. (1) the trending-albums streaming gate was unpaced — `$warm` off `$onPending`, plus `$pumping`/`$gapTimer`, built 1.0.4; a paced gate times out into the 1h TTL: ACCEPTED, Simon's call. (2) `_buildingEnd` freed a NEWER pass's flag after the backstop expired — the flag is now a token. (3) a synchronous Spotify refusal skipped the paced gap — the resolvers signal it, `$holding` stops the loop. (2)+(3) built 1.0.5. **Round CLOSED by Simon 2026-09-16.** Closes those defects only | C | `CLOSED IN THE 1.0.3 REVIEW —` |
 | 1.0.5 review (round four on the back-off): NO findings — records what was checked across all three fixes, and one PRE-1.0.4 observation deliberately not reported (the albums gate files a refused album as a drop). Round CLOSED by Simon; pushed to `dev`. Not a suppression of the fix code | C | `CLOSED IN THE 1.0.5 REVIEW —` |
 | Slow artwork / server freezes: cold archive.org cover fetch freezes LMS. Cause FOUND (Discography §A3 `THE FREEZE IS TLS 1.3`: `Net::HTTPS::NB`'s blocking read under TLS 1.3), NOT resizing/size/DNS/HQPlayer. Lying markers FIXED in 1.0.18 (the warm asks the proxy's cache, key = slash-less + url-DECODED; `lbf:imgwarm:` retired; failures held 1d via `lbf:imgmiss:`). Archive covers downloaded over TLS 1.2 by CoverFetch since 1.0.34, INSTALLED + VERIFIED LIVE 2026-10-14 (freeze gone: worst ping 0.49 s over 59 cold downloads, was 11.3 s; the sub-second residual's cause unknown); LBF's other HTTPS calls still TLS 1.3 | B | `SLOW ARTWORK / SERVER FREEZES` |
-| `getRecordingMetadata` has no 429 back-off (5 refused chunks on the Weekly Tracks map, 2026-10-14). A fix on the SHARED function was REVERTED 2026-10-15 (Simon): it changed playlists, follow list and DSTM, which always worked. A CALLER-SCOPED fix is BUILT as 1.0.35 2026-10-15: opt-in `wait_until` on the Weekly Tracks map and `$fillMeta` only, every wait inside the fan-out's own 30 s. It READS the shared deadline and never WRITES it (deliberate, not a finding); other callers are unchanged. VERIFIED LIVE 2026-10-15, but that check logged the 2 s floor: code review 2026-10-15 found `_lbResetIn` read the header off the wrong callback argument; FIXED in 1.0.36 (reads the 3rd), INSTALLED 2026-10-16, Reset-In live check STILL OWED (no refusal occurred). Code review 2026-10-16 (Simon: "fix 1 & 7"): a STATED reset is no longer grown by the attempt, only the floor is; BUILT as 1.0.37, not installed yet; `_lbNoteLimit` untouched | top | `getRecordingMetadata HAS NO 429 BACK-OFF` |
+| `getRecordingMetadata` has no 429 back-off (5 refused chunks on the Weekly Tracks map, 2026-10-14). A fix on the SHARED function was REVERTED 2026-10-15 (Simon): it changed playlists, follow list and DSTM, which always worked. A CALLER-SCOPED fix is BUILT as 1.0.35 2026-10-15: opt-in `wait_until` on the Weekly Tracks map and `$fillMeta` only, every wait inside the fan-out's own 30 s. It READS the shared deadline and never WRITES it (deliberate, not a finding); other callers are unchanged. VERIFIED LIVE 2026-10-15, but that check logged the 2 s floor: code review 2026-10-15 found `_lbResetIn` read the header off the wrong callback argument; FIXED in 1.0.36 (reads the 3rd), INSTALLED 2026-10-16, Reset-In live check STILL OWED (no refusal occurred). Code review 2026-10-16 (Simon: "fix 1 & 7"): a STATED reset is no longer grown by the attempt, only the floor is; BUILT as 1.0.37, INSTALLED 2026-10-16, install verified live, reviewed on its own (no defect); `_lbNoteLimit` untouched. Open, no decision: after the last retry the next chunk goes straight into the spent window (pre-dates 1.0.37) | top | `getRecordingMetadata HAS NO 429 BACK-OFF` |
 | 1.0.34: archive covers downloaded by `CoverFetch` over TLS 1.2 (handler ungated, coalesced per source url, file hand-off, one retry, none on 404); source front-500; the warm asks for the UNSIZED cover only (`COVER_SPECS ['']`) — Simon 2026-10-14. HOLD_MAX / queue / Discogs NOT ported, deliberately | top | `## Cover downloads over TLS 1.2` |
 | ONE cached rendition is NOT enough and Qobuz does not do that: LMS refetches the SOURCE for any size it does not hold (measured 1.78s vs 0.04s; Qobuz 0.117s vs 0.042s). The measurement stands; **the 2026-09-23 decisions are SUPERSEDED 1.0.34** (Simon 2026-10-14): `COVER_SPECS ['']`, the unsized cover only, because no client asks for any other; source `front-500` | A3 | `Warming ONE rendition` |
 | Slow-artwork rework 1.0.16–1.0.31 (truthful warm via the proxy's own cache, `lbf:imgmiss:` holds + daily retry, provenance on `%coverRank`, saved last warm, home shelves = browse): every round CLOSED by Simon 2026-09-23, pushed to `dev`; cumulative review NO findings. Closes those defects only; the code is open to review. 1.0.31 NOT installed | C | `ALL REVIEW ROUNDS 1.0.16–1.0.31 CLOSED` |
@@ -2576,13 +2607,27 @@ part of the plugin zip, so no zip rebuild / sha bump is needed when they change.
 ## Current Version
 
 **1.0.37** — built 2026-10-16 (zip sha 49a4d286), committed to dev with 1.0.36 (which was never committed on
-its own), NOT pushed, NOT installed yet. 57 entries, 758,656 bytes; the unzipped archive diffs identical to
+its own) as f2e0e33, NOT pushed, **INSTALLED 2026-10-16 (restart 12:17:24). Install VERIFIED LIVE; the
+Reset-In path did NOT run (no refusal), so that check is STILL OWED.** Live, over HTTP, plugin log at DEBUG
+for the test, restored to WARN: `plugin_version` 1.0.37; `Build changed (1.0.36 -> 1.0.37): derived cache
+KEPT; genre cache KEPT`. Weekly Refresh (`item_id:7.0`, Dining Room, browse only) at 12:18:34: building row
+at once, following re-fetched (13, 1.1 s; its 12 h cache had lapsed), stats fan-out from cache (5 ms), map
+250 in 4.6 s with no refusal, 50 tracks (6 owned excluded), total 11.8 s; the list read back 50 tracks, a year
+on all 50, no artist or album twice. The build-changed catch-up tick fired at 12:20:25 (boot + `WARM_DELAY`)
+and every stage ended by 12:24:14: covers 82 downloaded, 896 already warm, 11 not cached (9 x 404 with no
+retry, 2 x 500 after one retry; a third 500 recovered on the retry), peak 8 in flight; `genres_lastfm_all` 141
+requested, 0 failed; `trending_tracks` cache-hit; `detail_main_ready` 1. Log since the restart: no
+`rate-limited`, no `chunk failed`, no CoverFetch, resize or Perl error. One MusicBrainz back-off at 12:24:22
+(LBF's queue, 5 s, as designed; Discography's own at 12:22:32, not the same window). **To provoke the
+Reset-In check:** a Weekly Refresh after the follower stats cache lapses (last filled 22:32 on 10-15, 24 h).
+The build: 57 entries, 758,656 bytes; the unzipped archive diffs identical to
 the tree, and `t_loads` (22), `t_recmetabackoff` (179) and `t_coverfetch` (85) pass against the extracted
 copy. `DEV_BUILD` 0, `RESET_CACHE_ON_BUILD` 0, no key version bumped: caches preserved. Code review of
 2026-10-16, finding 1 (Simon: "fix 1 & 7"): `API::_lbResetIn` takes a STATED `X-RateLimit-Reset-In` as it is
 on every attempt, and only the 2 s floor grows (1.0.36 doubled a stated reset on a second refusal and could
 drop a chunk that had room). One sub in `API.pm` plus comments; `_lbNoteLimit` untouched.
-`t_recmetabackoff.pl` 179, anti-tested 4 ways; all 40 suites exit 0. Full record:
+`t_recmetabackoff.pl` 179, anti-tested 4 ways (195 after the second review, which changed only the suite and
+this ledger); all 40 suites exit 0. Full record:
 the `CODE REVIEW 2026-10-16` bullet in `getRecordingMetadata HAS NO 429 BACK-OFF`.
 
 **1.0.36** — built 2026-10-15 (zip sha 0232dff6), **INSTALLED 2026-10-16 (restart 23:59:35), committed to dev

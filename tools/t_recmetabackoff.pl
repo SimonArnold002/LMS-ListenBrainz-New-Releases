@@ -514,7 +514,6 @@ run_section '6. THE WINDOW BOUNDS EVERY WAIT; past it, behaviour is as without o
     # is taken. 1.0.36 grew the stated reset by the attempt (4 s became 8 s, 4 + 8 > 10)
     # and dropped a chunk the real wait had room for.
     reset_world();
-    my $meta;
     ($done, $meta) = (0, undef);
     $until = $NOW + 10;
     $api->getRecordingMetadata(mbids(10), sub { $done++; $meta = shift }, wait_until => $until);
@@ -642,6 +641,17 @@ run_section '10. _lbResetIn: _lbNoteLimit\'s FLOOR, A STATED RESET AS IT IS, NOT
             ok(near($mine, $want), "$label: $want s, the stated reset as it is" . ($reset > $cap ? ' (capped)' : ''));
             ok(scalar($lbWait->() == 0), "$label: and nothing recorded");
         }
+    }
+    # THE PARSE STAYS SHARED. The header read is still written out twice, once in each
+    # sub, and at attempt 1 nothing grows, so the two must agree on EVERY header value,
+    # messy ones included. Loosen the regex in one copy only and this goes red (review
+    # of 1.0.37: the stated-value loop above uses clean values only).
+    for my $reset (undef, 'junk', 0, 1, 3, 7.5, 9999, '4 ', ' 7', '+4', '-3', '1e3', '07', '4.', '.5', '') {
+        reset_world();
+        my $mine = $lbResetIn->(response_429($reset), 1);
+        my $theirs = $lbNote->(response_429($reset), 1);
+        ok(scalar(defined $mine && near($mine, $theirs)),
+           "Reset-In '" . ($reset // 'absent') . "', attempt 1: read as _lbNoteLimit reads it ($theirs s)");
     }
     # CONTROL: the shared function was not touched. Its callers never reach this branch
     # (§13: they hand it no headers); the pin is that its arithmetic did not move.
