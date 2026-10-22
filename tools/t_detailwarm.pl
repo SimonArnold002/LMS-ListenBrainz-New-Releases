@@ -80,6 +80,9 @@ my $runner = $1;
 # went back to widening For You with a MuSpy window of its own.
 $src =~ /^(sub _sectionBounds \{.*?^\})/ms or die 'section bounds missing';
 my $bounds = $1;
+# _creditMbids is lifted too: the runner hands the credit's MBIDs to _findPlayable.
+$src =~ /^(sub _creditMbids \{.*?^\})/ms or die 'credit mbids missing';
+my $credit = $1;
 {
     package R;
     our (%values, @calls, $player, $failMb, $failStream);
@@ -115,7 +118,7 @@ my $bounds = $1;
         $R::values{'tracks:'.$id}={media=>[]}; $ok->({media=>[]});
     }
 }
-eval "package R; no strict 'vars'; $runner $bounds"; die $@ if $@;
+eval "package R; no strict 'vars'; $runner $bounds $credit"; die $@ if $@;
 my $rel = {release_mbid=>'id', artist=>'artist', release_name=>'album'};
 my ($retry, $work);
 $R::player=1;

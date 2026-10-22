@@ -206,6 +206,11 @@ use constant STREAM_NOMATCH_TTL => 1 * 86400;
 # Per-service streaming-search timeout: a slow/hung service is treated as "no
 # match" after this so it can't hold up the (parallel) lookup.
 use constant STREAM_SVC_TIMEOUT => 8;
+# Most names of a joint credit the second streaming pass searches one by one
+# (_findPlayable's @parts). NOT getReleaseGroupByName's cap: that one keeps 3 TERMS
+# counting the full credit (so 2 names); this counts NAMES only, the credit is sent
+# beside them. "A & B & C & D": 2 names there, 3 here.
+use constant CREDIT_PARTS_MAX => 3;
 # Cap on streaming matches shown — a generic single-word album ("Prism") can
 # prefix-match dozens of unrelated albums on a service (one search returned 48);
 # bound the detail page so it stays fast and sane.
@@ -2908,7 +2913,8 @@ sub _buildAlbumsData {
                                         }
                                         else { $pump->(); }
                                     }
-                                }, $a->{artist}, $a->{title}, '', $force, $a->{year}, $a->{type}, $a->{artist_mbid});
+                                }, $a->{artist}, $a->{title}, '', $force, $a->{year}, $a->{type}, $a->{artist_mbid},
+                                   $a->{credit_mbids});
                             }
                             $pumping = 0;
                         };
@@ -3021,6 +3027,8 @@ sub _aggregateAlbums {
             # Backfill identity/art from whichever follower's row carries them.
             $alb->{release_group_mbid} ||= $r->{release_group_mbid} || '';
             $alb->{artist_mbid}        ||= $r->{artist_mbid}        || '';
+            $alb->{credit_mbids}       ||= $r->{credit_mbids}
+                if ref $r->{credit_mbids} eq 'ARRAY' && @{ $r->{credit_mbids} };
             $alb->{caa_id}             //= $r->{caa_id};
             $alb->{caa_release_mbid}   ||= $r->{caa_release_mbid}   || '';
         }
@@ -3035,6 +3043,7 @@ sub _aggregateAlbums {
         {
             release_group_mbid => $_->{release_group_mbid},
             title => $_->{title}, artist => $_->{artist}, artist_mbid => $_->{artist_mbid},
+            credit_mbids => $_->{credit_mbids},   # undef = not known (see _findPlayable)
             caa_id => $_->{caa_id}, caa_release_mbid => $_->{caa_release_mbid},
             breadth => scalar(keys %{ $_->{fol} }), plays => $_->{plays},
         }
@@ -3180,6 +3189,10 @@ sub _trendingAlbumRel {
         # still resolves to undef and the row shows the plugin icon, as before.
         caa_release_group_mbid     => $agg->{release_group_mbid},
         artist_mbids               => ($agg->{artist_mbid} ? [ $agg->{artist_mbid} ] : []),
+        # The whole credit, kept apart from artist_mbids (the blocked-artist filter
+        # reads that one); present even when undef so _creditMbids never falls back
+        # to the single primary MBID above.
+        credit_mbids               => (ref $agg->{credit_mbids} eq 'ARRAY' ? [ @{ $agg->{credit_mbids} } ] : undef),
     };
 }
 
@@ -4591,7 +4604,7 @@ sub _warmReleaseDetails {
             };
             $finish->();
         }, $artist, $album, $mbid, undef, $year, $rel->{release_group_primary_type},
-           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef));
+           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef), _creditMbids($rel));
     };
     # The tracklist is cached by API::getTracklist (ListenBrainz by release group,
     # MusicBrainz for the exact release only when ListenBrainz has none), and
@@ -7425,7 +7438,7 @@ sub _releaseDetail {
             $pending--;
             $finish->();
         }, $artist, $album, $mbid, undef, $year, $rel->{release_group_primary_type},
-           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef));
+           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef), _creditMbids($rel));
     }
 
     # Genres — the SAME source the lists use, so the detail page can no longer
@@ -8135,8 +8148,20 @@ sub _bcMarkerKey {
 # matching album as a directly-playable node (one tap to play / add), using
 # each plugin's own search API rather than a generic search drill-down.
 my $albumDetailFlights;
+# The MBIDs of EVERY artist in a release's credit, for _findPlayable's joint-credit
+# test: `credit_mbids` where the row carries it (Trending / People You Follow, whose
+# artist_mbids holds only the primary artist, for the blocked-artist filter), else
+# the release's own artist_mbids (For You / All Releases / MuSpy carry the credit
+# there). A row with `credit_mbids` present but undef answers undef: not known.
+sub _creditMbids {
+    my ($rel) = @_;
+    return undef unless ref $rel eq 'HASH';
+    return (ref $rel->{credit_mbids} eq 'ARRAY' ? $rel->{credit_mbids} : undef) if exists $rel->{credit_mbids};
+    return ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids} : undef;
+}
+
 sub _findPlayable {
-    my ($client, $callback, $artist, $album, $mbid, $force, $year, $type, $artistMbid) = @_;
+    my ($client, $callback, $artist, $album, $mbid, $force, $year, $type, $artistMbid, $creditMbids) = @_;
 
     my $albumNorm  = _norm($album);
     my $artistNorm = _norm($artist);
@@ -8184,10 +8209,40 @@ sub _findPlayable {
     # escapes with uri_escape_utf8, so it's in the character camp — while
     # Deezer's complex_to_query and Bandcamp want OCTETS. Each adapter's
     # query_enc picks its spelling at the call site.
-    my $qChars     = $artist;
-    utf8::decode($qChars) unless utf8::is_utf8($qChars);   # no-op if not valid UTF-8
-    my $qBytes     = $artist;
-    utf8::encode($qBytes) if utf8::is_utf8($qBytes);
+    my $spell = sub {
+        my ($s, $enc) = @_;
+        if (($enc || 'bytes') eq 'chars') { utf8::decode($s) unless utf8::is_utf8($s) }   # no-op if not valid UTF-8
+        else                              { utf8::encode($s) if utf8::is_utf8($s) }
+        return $s;
+    };
+
+    # THE NAMES INSIDE A JOINT CREDIT (2026-10-16, Simon: "Andy Bell & Masal –
+    # Common Primitives" missed; "its in qobuz under each artist"). MusicBrainz
+    # credits it to two artists, Qobuz files it under each of them, and Qobuz's
+    # search for the joint string never returns it (measured live: the search
+    # answered, nothing matched, and the alias pass re-sent the same string). So on
+    # a clean miss the second pass ALSO searches each name in the credit, through
+    # THE one collab splitter (API::splitArtistCredits, as the manual Bandcamp
+    # search and getReleaseGroupByName do). Matching is unchanged: every result
+    # still faces _albumMatchesAlt against the FULL credit and the title.
+    # Not for a Various Artists credit; parts under 2 characters dropped; at most
+    # CREDIT_PARTS_MAX names (see the constant: not getReleaseGroupByName's cap).
+    #
+    # ONLY A CREDIT OF SEVERAL ARTISTS (code review 2026-10-21). The splitter reads any
+    # "&" "," "+" " x " as a join, so "Mumford & Sons", "Earth, Wind & Fire" and "Lil
+    # Nas X" came apart and each fragment was searched on every miss. MusicBrainz
+    # already says which it is: a band is ONE artist ("Blank & Jones" carries one
+    # MBID, measured on ListenBrainz's stats 2026-10-22), a collaboration is several
+    # ("Andy Bell & Masal" carries two). So $creditMbids (the credit's MBIDs, see
+    # _creditMbids) decides: exactly one = one artist, no names searched; two or more
+    # = split; none or not passed = not known, so the string split stands as before.
+    my $credited = ref $creditMbids eq 'ARRAY' ? scalar(grep { defined && length } @$creditMbids) : 0;
+    my @parts;
+    if (lc($artistMbid // '') ne VA_MBID && $credited != 1) {
+        (undef, @parts) = Plugins::ListenBrainzFreshReleases::API::splitArtistCredits($artist);
+        @parts = grep { length($_) >= 2 } @parts;
+        splice(@parts, CREDIT_PARTS_MAX) if @parts > CREDIT_PARTS_MAX;
+    }
 
     # Bandcamp is deliberately NOT auto-searched: its plugin search is
     # cookie-dependent / often broken AND does heavy SYNCHRONOUS response-parsing
@@ -8249,16 +8304,23 @@ sub _findPlayable {
     # service's matches (or an empty result if nothing matched) are cached.
     #
     # ONE PASS of that search. $alts is undef on the first pass and the artist's
-    # OTHER names on the alias pass (see $resolve). The pass is handed itself as
-    # $self rather than capturing its own variable, which would be a reference cycle
-    # Perl never collects (the getArtistMbidByName leak fixed in 0.9.95).
+    # OTHER names on the second pass (see $resolve), [] when only the credit's parts
+    # are searched. The pass is handed itself as $self rather than capturing its own
+    # variable, which would be a reference cycle Perl never collects (the
+    # getArtistMbidByName leak fixed in 0.9.95). $carry counts an inconclusive step
+    # the pass inherits: an alias lookup that FAILED before a parts-only pass.
     my $runPass = sub {
-        my ($self, $alts) = @_;
+        my ($self, $alts, $carry) = @_;
         my @result       = map { undef } @adapters;   # undef = pending, [] = miss, [..] = match
         my $resolved     = 0;
         my $servicesPending = scalar @adapters;
-        my $inconclusive = 0;   # services that couldn't be queried (no handler / timeout / error)
+        my $inconclusive = $carry || 0;   # services that couldn't be queried (no handler / timeout / error)
         my $refused      = 0;   # of those, searches Spotify refused unsent (the 'refused' tag)
+        # The RAW strings this pass sends to every service. The first pass sends the
+        # credit as given. The second sends it again only when there are other names
+        # to match its results against (with none, the first pass's answer would just
+        # repeat), plus each name in a joint credit.
+        my @queries = !$alts ? ($artist) : ((@$alts ? ($artist) : ()), @parts);
 
         my $store = sub {
             my ($items, $win) = @_;
@@ -8315,13 +8377,21 @@ sub _findPlayable {
             # on a CLEAN miss: an inconclusive one already retries on its schedule. A
             # lookup that FAILS makes the miss inconclusive, so it is retried on that
             # schedule too rather than pinned for the day on half an answer.
+            #
+            # A JOINT CREDIT'S NAMES ride in the same pass (2026-10-16, see @parts):
+            # each is searched beside the other names. A credit with parts gets the
+            # pass even when the artist has no other names, and even when the lookup
+            # FAILED, in which case the pass carries that failure, so a miss still
+            # reads inconclusive and keeps its retry schedule.
             if (!@$items && !$inconclusive && !$alts) {
                 _artistAltNames($artist, $artistMbid, sub {
                     my ($names) = @_;
-                    if (ref $names eq 'ARRAY' && @$names) {
-                        $log->info("play-via '$query': no match; retrying with "
-                            . scalar(@$names) . " other name(s) for the artist");
-                        return $self->($self, $names);
+                    my $other = ref $names eq 'ARRAY' ? scalar(@$names) : 0;
+                    if ($other || @parts) {
+                        $log->info("play-via '$query': no match; retrying with $other other name(s)"
+                            . " for the artist" . (@parts ? " and the credit's names '"
+                            . join("', '", @parts) . "'" : ''));
+                        return $self->($self, ($other ? $names : []), (defined $names ? 0 : 1));
                     }
                     $inconclusive++ unless defined $names;
                     $store->($items, $win);
@@ -8387,17 +8457,65 @@ sub _findPlayable {
 
             # Per-service timeout → inconclusive (not a confirmed miss) so a slow/hung
             # service retries soon rather than caching a false no-match for the day.
+            # A pass of several queries sets $onTimeout, so the matches its answered
+            # queries already found are kept rather than dropped (code review 2026-10-21).
+            my $onTimeout;
             $svcTimer = Slim::Utils::Timers::setTimer(undef, time() + STREAM_SVC_TIMEOUT, sub {
                 return if $settled;
                 $log->warn("play-via $svc timed out") unless $resolved;
+                return $onTimeout->() if $onTimeout;
                 $settle->(undef);
             });
 
-            my $queryEnc = ($a->{query_enc} || 'bytes') eq 'chars' ? $qChars : $qBytes;
-            eval { $a->{run}->($client, $queryEnc, $artistNorm, $albumNorm, $svc, $settle, $album, $alts); 1 } or do {
-                $log->warn("play-via $svc failed: $@");
-                $settle->(undef);
+            my @q = map { $spell->($_, $a->{query_enc}) } @queries;
+            unless (@q) { $settle->([]); next; }   # unreachable: a second pass always has a query
+            # One query (every first pass, and a second pass with nothing to split):
+            # the service answers the pass directly, exactly as before.
+            if (@q == 1) {
+                eval { $a->{run}->($client, $q[0], $artistNorm, $albumNorm, $svc, $settle, $album, $alts); 1 } or do {
+                    $log->warn("play-via $svc failed: $@");
+                    $settle->(undef);
+                };
+                next;
+            }
+            # Several: the service settles once every query has answered, with the
+            # union of their matches (one row per album id). No match anywhere and any
+            # query unanswered = inconclusive, carrying Spotify's 'refused' tag if a
+            # refusal was among them; otherwise a clean miss. Each query answers once:
+            # an adapter that calls back and then dies cannot count twice. The timeout
+            # settles the same way with what has answered so far: a match found is a
+            # match, and with none the still-unanswered queries make it inconclusive.
+            # Each query's matches go in ITS OWN slot and the union reads them in query
+            # order, so the first row (the primary, the one cached) does not depend on
+            # which answer arrived first (code review 2026-10-21).
+            my $left = scalar @q;
+            my (@slot, $failed, $tag);
+            my $finish = sub {
+                my ($timedOut) = @_;
+                my @got = map { @{ $_ || [] } } @slot;
+                if (@got) {
+                    my %seen;
+                    $settle->([ grep { !defined $_->{_albumid} || !$seen{ $_->{_albumid} }++ } @got ]);
+                }
+                elsif ($failed || $timedOut) { $settle->(undef, $tag) }
+                else                         { $settle->([]) }
             };
+            $onTimeout = sub { $finish->(1) };
+            my $one = sub {
+                my ($k, $res, $t) = @_;
+                if (ref $res eq 'ARRAY') { $slot[$k] = $res }
+                else { $failed++; $tag = 'refused' if ($t // '') eq 'refused' }
+                return if --$left;
+                $finish->(0);
+            };
+            for my $k (0 .. $#q) {
+                my $done = 0;
+                my $cb   = sub { return if $done++; $one->($k, @_) };
+                eval { $a->{run}->($client, $q[$k], $artistNorm, $albumNorm, $svc, $cb, $album, $alts); 1 } or do {
+                    $log->warn("play-via $svc failed: $@");
+                    $cb->(undef);
+                };
+            }
         }
     };
     $runPass->($runPass, undef);

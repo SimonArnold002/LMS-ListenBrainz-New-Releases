@@ -112,7 +112,11 @@ is($answers[-1],'new','replacement flight answers from its own response');
     sub _llRelType { '' }
     sub _missRetryAt { $main::now+60 }
     sub _artistAltNames { $_[2]->([]) }   # the alias pass has nothing to add here
+    # _findPlayable splits a joint credit (2026-10-16); 'artist' has no parts, so
+    # nothing here changes, but the names must exist for the lifted body to compile.
+    use constant VA_MBID=>'89ad4ac3-39f7-470e-963a-56509c546377'; use constant CREDIT_PARTS_MAX=>3;
 }
+eval 'package Plugins::ListenBrainzFreshReleases::API; '.grab('API','splitArtistCredits');die $@ if $@;
 eval 'package B; no strict "vars"; '.grab('Browse','_findPlayable');die $@ if $@;
 my @results;
 B::_findPlayable('player',sub{push @results,shift},'artist','album','id');

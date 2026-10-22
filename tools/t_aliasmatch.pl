@@ -31,6 +31,11 @@
 #   * getArtistAliases accepts on the fold alone (no alias) -> sections 2, 3, 4
 #   * getArtistAliases without `length $mbid`              -> section 2
 #   * a failed request cached                              -> section 2
+#   * the per-service timeout drops the matches found      -> section 4b
+#   * the MBID count ignored (`&& $credited != 1` dropped)  -> section 4c
+#   * credit_mbids not parsed / aggregated / put on the rel -> section 4c
+#   * a trending rel falling back to its ONE artist_mbid    -> section 4c
+#     (`return $onTimeout->() if $onTimeout;` removed, or `$finish->(0)` on timeout)
 #
 # Exit 0 = all good. Exit 1 = at least one regressed.
 use strict;
@@ -98,7 +103,7 @@ eval "package $BR;\nuse strict; use warnings; use utf8;\n"
    . "our \$cache = T::Cache->new; our \$log = bless {}, 'T::Log'; our \$albumDetailFlights;\n"
    . join('', map { constant_line($BSRC, $BROWSE, $_) }
                   qw(STREAM_FOUND_TTL STREAM_NOMATCH_TTL STREAM_SVC_TIMEOUT MISS_RETRY_SCHEDULE
-                     SPOTIFY_FREE_PASSES VA_MBID))
+                     SPOTIFY_FREE_PASSES VA_MBID CREDIT_PARTS_MAX))
    . "sub _spotifyBackingOff { 0 }\n"
    . $FOLD . "\n"
    . "our \@ADAPTERS; sub _orderedAdapters { \@ADAPTERS }\n"
@@ -107,7 +112,7 @@ eval "package $BR;\nuse strict; use warnings; use utf8;\n"
    . "sub _llRelType { undef }\n"
    . grabB(qw(_norm _stripFmt _asciiNorm _punctNorm _stripArtistPrefix _artistMatch _albumMatches
               _albumMatchesAlt _artistAltNames _streamId _cacheStream _stripStreamUrls
-              _missRetryAt _findPlayable))
+              _missRetryAt _creditMbids _findPlayable _aggregateAlbums _trendingAlbumRel))
    . "1;" or die $@;
 
 eval "package $API;\nuse strict; use warnings; use utf8;\n"
@@ -116,7 +121,8 @@ eval "package $API;\nuse strict; use warnings; use utf8;\n"
    . "our (\@HOSTED, %HOSTED);\n"
    . "sub _hostedGet { my (\$path, \$found, \$miss) = \@_; push \@HOSTED, \$path;\n"
    . "    my \$r = \$HOSTED{\$path}; return \$miss->() unless ref \$r eq 'HASH'; \$found->(\$r) }\n"
-   . grabA(qw(splitArtistCredits _hostedSeg _foldEq getArtistAliases getArtistMbidByName))
+   . grabA(qw(splitArtistCredits _hostedSeg _foldEq getArtistAliases getArtistMbidByName
+              _primaryArtistMbid _parseTopReleaseGroups))
    . "1;" or die $@;
 
 my ($p, $f) = (0, 0);
@@ -269,34 +275,66 @@ section('3. getArtistMbidByName — the radio lookup, community API only');
 # ===========================================================================
 # The resolver. One fixture service; the catalogue decides what it returns, through
 # the real _albumMatchesAlt, exactly as the shipped adapters do.
-our (@SEARCHES, @CATALOGUE, $INCONCLUSIVE);
+our (@SEARCHES, @CATALOGUE, $INCONCLUSIVE, %Q_FAIL, $ENC);
+# A catalogue entry with `found_by` (normalised query strings) is returned ONLY to a
+# search for one of them — the shape of the field case, where Qobuz's search for the
+# joint credit never returns the album and a search for either artist does. With no
+# `found_by` it is returned to every search, as before. %Q_FAIL makes the search for
+# one normalised query answer undef (or undef + 'refused'); 'hang' never answers it,
+# and resolve(fire => N) then moves the clock N seconds on and fires the timers due;
+# 'defer' holds the answer back until resolve(release => 'order' | 'reverse') sends
+# the held answers, in query order or the other way round.
+our @DEFER;
+sub fixtureAnswer {
+    my ($qn, $collect, $an, $aln, $albumRaw, $alts) = @_;
+    my @hit = grep { $AMA->($an, $aln, $_->{artist}, $_->{title}, $albumRaw, $alts) }
+              grep { !$_->{found_by} || grep { $_ eq $qn } @{ $_->{found_by} } } @main::CATALOGUE;
+    $collect->([ map { +{ name => $_->{title}, _svctitle => $_->{title}, type => 'playlist',
+                          (defined $_->{id} ? (_albumid => $_->{id}) : ()) } } @hit ]);
+}
 sub adapter {
     my ($name) = @_;
-    return { name => $name, icon => '', query_enc => 'chars', run => sub {
+    return { name => $name, icon => '', query_enc => ($main::ENC || 'chars'), run => sub {
         my ($client, $q, $an, $aln, $svc, $collect, $albumRaw, $alts) = @_;
-        push @main::SEARCHES, { svc => $svc, alts => $alts };
+        push @main::SEARCHES, { svc => $svc, alts => $alts, q => $q };
         die "alias pass looped\n" if @main::SEARCHES > 20;
         return $collect->(undef) if $main::INCONCLUSIVE;
-        my @hit = grep { $AMA->($an, $aln, $_->{artist}, $_->{title}, $albumRaw, $alts) } @main::CATALOGUE;
-        $collect->([ map { +{ name => $_->{title}, _svctitle => $_->{title}, type => 'playlist' } } @hit ]);
+        my $qn = $N->($q);
+        if (my $why = $main::Q_FAIL{$qn}) {
+            return if $why eq 'hang';
+            if ($why eq 'defer') { push @main::DEFER, [ $qn, $collect, $an, $aln, $albumRaw, $alts ]; return }
+            if ($why eq 'die_after') { $collect->([]); die "renderer blew up after answering\n" }
+            return $collect->(undef, $why eq 'refused' ? 'refused' : undef);
+        }
+        fixtureAnswer($qn, $collect, $an, $aln, $albumRaw, $alts);
     } };
 }
 sub resolve {
     my (%o) = @_;
+    $ENC = $o{enc};
     { no strict 'refs';
       ${"${BR}::cache"} = T::Cache->new; ${"${BR}::albumDetailFlights"} = undef;
       @{"${BR}::ADAPTERS"} = (adapter('Qobuz')); }
     resetApi() unless $o{keep_api};
     hosted(%{ $o{hosted} || {} });
-    @SEARCHES = (); @CATALOGUE = @{ $o{catalogue} || [] }; $INCONCLUSIVE = $o{inconclusive} ? 1 : 0;
+    @SEARCHES = (); @TIMERS = (); @DEFER = (); @CATALOGUE = @{ $o{catalogue} || [] }; $INCONCLUSIVE = $o{inconclusive} ? 1 : 0;
+    %Q_FAIL = %{ $o{q_fail} || {} };
     my $mbid = $o{mbid} // 'rel-1';
     my $got;
     no strict 'refs';
     &{"${BR}::_findPlayable"}('player', sub { $got = shift }, $o{artist}, $o{album}, $mbid,
-                              undef, '2026', 'Album', $o{artist_mbid});
+                              undef, '2026', 'Album', $o{artist_mbid}, $o{credit_mbids});
+    my $answered = defined $got ? 1 : 0;   # before any timer fires
+    if ($o{release}) { fixtureAnswer(@$_) for ($o{release} eq 'reverse' ? reverse @DEFER : @DEFER) }
+    if ($o{fire}) {
+        local $main::NOW = $main::NOW + $o{fire};
+        for my $t (@TIMERS) { next if $t->[4] || $t->[1] > $main::NOW; $t->[4] = 1; $t->[2]->() }
+    }
     my $c = ${"${BR}::cache"};
-    return { items    => (ref $got eq 'HASH' ? scalar(@{ $got->{items} || [] }) : -1),
+    return { answered => $answered,
+             items    => (ref $got eq 'HASH' ? scalar(@{ $got->{items} || [] }) : -1),
              entry    => $c->{d}{"stream:$mbid"}, ttl => $c->{ttl}{"stream:$mbid"},
+             order    => join(', ', map { $_->{_albumid} // '?' } @{ $c->{d}{"stream:$mbid"}{items} || [] }),
              searches => [ @SEARCHES ], lookups => scalar(@{ hostedLog() }) };
 }
 
@@ -361,6 +399,213 @@ section('4. _findPlayable — the alias pass, once, and only on a clean miss');
 }
 
 # ===========================================================================
+section('4b. _findPlayable — the second pass also searches each name in a joint credit');
+{
+    # FIELD CASE (2026-10-16, Simon): "Andy Bell & Masal – Common Primitives". MusicBrainz
+    # credits Andy Bell (5946e805) & Masal; Qobuz files it under EACH artist, and its
+    # search for the joint string never returns it. Live log before the fix:
+    #   play-via 'andy bell and masal': no match; retrying with 1 other name(s) for the artist
+    #   play-via 'andy bell and masal': no match on any service [alias pass]
+    my ($FOUND, $NOMATCH) = do { no strict 'refs'; (&{"${BR}::STREAM_FOUND_TTL"}(), &{"${BR}::STREAM_NOMATCH_TTL"}()) };
+    my $CAP = do { no strict 'refs'; &{"${BR}::CREDIT_PARTS_MAX"}() };
+    my $seg = do { no strict 'refs'; \&{"${API}::_hostedSeg"} };
+    my $abm = 'Andy Bell & Masal';
+    my $AB  = 'andy-1';
+    my %abAliases = ('artist/' . $seg->($abm) . "/aliases?mbid=$AB" =>
+                         { name => 'Andy Bell', mbid => $AB, aliases => [] });
+    my @onQobuz = ({ artist => 'Andy Bell', title => 'Common Primitives', id => 'q-cp',
+                     found_by => [ 'andy bell', 'masal' ] });
+    my $qs = sub { join ' | ', map { $_->{q} } @{ $_[0]{searches} } };
+
+    my $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB,
+                    catalogue => \@onQobuz, hosted => \%abAliases);
+    is('THE FIELD CASE is MATCHED', $r->{items}, 1);
+    is('...first the credit, then the credit again (other names known) and each of its names',
+       $qs->($r), 'Andy Bell & Masal | Andy Bell & Masal | Andy Bell | Masal');
+    is('...the first search carries no names, every second-pass search carries THE other names',
+       join(' / ', map { ref $_->{alts} eq 'ARRAY' ? join(',', @{ $_->{alts} }) : '(none)' } @{ $r->{searches} }),
+       '(none) / andy bell / andy bell / andy bell');
+    is('...one row although BOTH names found it (one row per album id)', $r->{items}, 1);
+    is('...cached for the found age', $r->{ttl}, $FOUND);
+
+    $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB, hosted => \%abAliases,
+                 catalogue => [ { %{ $onQobuz[0] }, found_by => [ 'andy bell and masal', 'andy bell', 'masal' ] } ]);
+    is('CONTROL: found by the joint string -> matched on the FIRST search', $r->{items}, 1);
+    is('...one search, no lookup, no names searched', scalar(@{ $r->{searches} }) . '/' . $r->{lookups}, '1/0');
+
+    $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB, catalogue => \@onQobuz,
+                 hosted => { 'artist/' . $seg->($abm) . "/aliases?mbid=$AB" => { name => $abm } });
+    is('no other names known: the names alone are searched, and match', $r->{items}, 1);
+    is('...the credit is NOT re-sent (the first pass already had its answer)',
+       $qs->($r), 'Andy Bell & Masal | Andy Bell | Masal');
+
+    $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB, catalogue => \@onQobuz);
+    is('the alias lookup FAILS: the names are still searched, and match', $r->{items}, 1);
+    is('...cached for the found age', $r->{ttl}, $FOUND);
+
+    $r = resolve(artist => $abm, album => 'Not On Any Service', artist_mbid => $AB, catalogue => \@onQobuz);
+    is('lookup FAILS and the names find nothing: a miss', $r->{items}, 0);
+    ok('...that stays INCONCLUSIVE (retried on the schedule), as before the change',
+       defined $r->{entry}{retry_at} && ($r->{entry}{tries} // 0) == 1);
+
+    $r = resolve(artist => $abm, album => 'Not On Any Service', artist_mbid => $AB, catalogue => \@onQobuz,
+                 hosted => \%abAliases);
+    is('a GENUINE miss stays a miss', $r->{items}, 0);
+    is('...after one second pass only (1 + 3 searches, no third pass)', scalar(@{ $r->{searches} }), 4);
+    ok('...a clean, durable no-match', !$r->{entry}{retry_at} && ($r->{ttl} // 0) == $NOMATCH);
+
+    $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB, hosted => \%abAliases,
+                 catalogue => [ { artist => 'Andy Bell', title => 'The View From Halfway Down', found_by => [ 'andy bell' ] } ]);
+    is('a name search never rescues a different TITLE', $r->{items}, 0);
+
+    $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB, hosted => \%abAliases,
+                 catalogue => [ { artist => 'The Masal Orchestra', title => 'Common Primitives', found_by => [ 'masal' ] } ]);
+    is('...nor another act that a name search turns up (gated on the FULL credit)', $r->{items}, 0);
+
+    $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB, catalogue => \@onQobuz,
+                 hosted => \%abAliases, q_fail => { 'masal' => 1 });
+    is('one name\'s search fails, the other finds it: MATCHED', $r->{items}, 1);
+
+    $r = resolve(artist => $abm, album => 'Not On Any Service', artist_mbid => $AB, catalogue => \@onQobuz,
+                 hosted => \%abAliases, q_fail => { 'masal' => 1 });
+    ok('one name\'s search fails, nothing found: INCONCLUSIVE, not a durable miss',
+       defined $r->{entry}{retry_at} && ($r->{entry}{tries} // 0) == 1);
+
+    $r = resolve(artist => $abm, album => 'Not On Any Service', artist_mbid => $AB, catalogue => \@onQobuz,
+                 hosted => \%abAliases, q_fail => { 'masal' => 'refused' });
+    is('a Spotify REFUSAL among the names keeps its tag (the attempt is given back)', $r->{entry}{free}, 1);
+
+    # THE PER-SERVICE TIMEOUT (code review 2026-10-21): one name's search never answers
+    # and the 8s timer settles the service. It used to settle it as inconclusive with
+    # nothing, dropping the match the other name had already found.
+    my $SVC_T = do { no strict 'refs'; &{"${BR}::STREAM_SVC_TIMEOUT"}() };
+    my @byBell = ({ %{ $onQobuz[0] }, found_by => [ 'andy bell' ] });
+    $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB, catalogue => \@byBell,
+                 hosted => \%abAliases, q_fail => { 'masal' => 'hang' });
+    is('CONTROL: one name\'s search hangs -> the service is still pending before its timer', $r->{answered}, 0);
+    $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB, catalogue => \@byBell,
+                 hosted => \%abAliases, q_fail => { 'masal' => 'hang' }, fire => $SVC_T + 1);
+    is('...the TIMEOUT keeps the match the other name found: MATCHED', $r->{items}, 1);
+    is('...cached for the found age, not as an inconclusive miss', $r->{ttl}, $FOUND);
+    $r = resolve(artist => $abm, album => 'Not On Any Service', artist_mbid => $AB, catalogue => \@byBell,
+                 hosted => \%abAliases, q_fail => { 'masal' => 'hang' }, fire => $SVC_T + 1);
+    ok('a hang with nothing found: INCONCLUSIVE (the unanswered search), not a clean miss',
+       $r->{items} == 0 && defined $r->{entry}{retry_at} && ($r->{entry}{tries} // 0) == 1);
+    $r = resolve(artist => $abm, album => 'Not On Any Service', artist_mbid => $AB, catalogue => \@byBell,
+                 hosted => \%abAliases, q_fail => { 'andy bell' => 'refused', 'masal' => 'hang' },
+                 fire => $SVC_T + 1);
+    is('a refusal then a hang: the timeout keeps the refused tag (the attempt is given back)',
+       $r->{entry}{free}, 1);
+
+    # THE UNION'S ORDER (code review 2026-10-21): two editions, each found by one name.
+    # The first row is the primary and the cached one; it must follow the QUERY order,
+    # not whichever answer happened to arrive first.
+    my @editions = ({ artist => 'Andy Bell', title => 'Common Primitives', id => 'HIRES', found_by => [ 'andy bell' ] },
+                    { artist => 'Andy Bell & Masal', title => 'Common Primitives', id => 'CD', found_by => [ 'masal' ] });
+    my %held = ('andy bell' => 'defer', 'masal' => 'defer');
+    $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB, catalogue => \@editions,
+                 hosted => \%abAliases, q_fail => \%held, release => 'order');
+    is('two editions, answers in query order: query order', $r->{order}, 'HIRES, CD');
+    $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB, catalogue => \@editions,
+                 hosted => \%abAliases, q_fail => \%held, release => 'reverse');
+    is('...answers arriving the OTHER way round: still query order', $r->{order}, 'HIRES, CD');
+
+    # THE OTHER NAMES REACH THE ADAPTERS in a pass of several queries: the credit's
+    # renamed artist is only matched through them (the content check above, as behaviour).
+    my $ohm = 'Oh Sees & Masal';
+    my %ohAliases = ('artist/' . $seg->($ohm) . '/aliases?mbid=oh-1' => { name => 'Osees', mbid => 'oh-1', aliases => [] });
+    $r = resolve(artist => $ohm, album => 'Protean Threat', artist_mbid => 'oh-1', hosted => \%ohAliases,
+                 catalogue => [ { artist => 'Osees', title => 'Protean Threat', id => 'os', found_by => [ 'oh sees and masal' ] } ]);
+    is('a renamed artist in a joint credit: MATCHED through the other names, in a pass with parts',
+       $r->{items} . ' / ' . $qs->($r), '1 / Oh Sees & Masal | Oh Sees & Masal | Oh Sees | Masal');
+
+    $r = resolve(artist => $abm, album => 'Common Primitives', artist_mbid => $AB, hosted => \%abAliases,
+                 catalogue => [ { %{ $onQobuz[0] }, found_by => [ 'masal' ] } ],
+                 q_fail => { 'andy bell and masal' => 'die_after' });
+    is('a search that answers and THEN dies counts once (the last name still decides)', $r->{items}, 1);
+
+    $r = resolve(artist => 'Alpha One & Bravo Two & Charlie Three & Delta Four & Echo Five', album => 'X Album',
+                 hosted => {});
+    is("at most $CAP names are searched (1 + $CAP searches)", scalar(@{ $r->{searches} }), 1 + $CAP);
+
+    # Not "& X": the splitter reads a bare "x" as a separator ("A x B"), so that
+    # credit never yields a one-letter part and would test nothing.
+    $r = resolve(artist => 'Andy Bell & Q', album => 'Nothing Here', hosted => {});
+    is('a one-letter part is not searched on its own', $qs->($r), 'Andy Bell & Q | Andy Bell');
+
+    $r = resolve(artist => 'Belle and Sebastian', album => 'Nothing Here', hosted => {});
+    is('a band name with a bare "and" is NOT split (one search, no second pass)', $qs->($r), 'Belle and Sebastian');
+
+    $r = resolve(artist => 'Various Artists & Someone', album => 'A Compilation', hosted => {},
+                 artist_mbid => '89ad4ac3-39f7-470e-963a-56509c546377');
+    is('a Various Artists credit is never split', scalar(@{ $r->{searches} }), 1);
+
+    my $bjork = "Bj\x{f6}rk"; utf8::upgrade($bjork);
+    $r = resolve(artist => "$bjork & Masal", album => 'Nothing Here', hosted => {}, enc => 'bytes');
+    my $bq = $r->{searches}[1]{q} // '';
+    ok('a BYTES service gets each name as octets', !utf8::is_utf8($bq) && $bq eq "Bj\xc3\xb6rk");
+    $r = resolve(artist => "$bjork & Masal", album => 'Nothing Here', hosted => {}, enc => 'chars');
+    $bq = $r->{searches}[1]{q} // '';
+    ok('...and a CHARS service as characters', utf8::is_utf8($bq) && $bq eq $bjork);
+}
+
+section('4c. a band is ONE artist: the credit\'s MBID count decides the split (code review 2026-10-21)');
+{
+    my $qs = sub { join ' | ', map { $_->{q} } @{ $_[0]{searches} } };
+    my $r = resolve(artist => 'Mumford & Sons', album => 'Rushmere', hosted => {}, credit_mbids => [ 'mumford-1' ]);
+    is('"Mumford & Sons", ONE MBID, clean miss: one search, nothing split', $qs->($r), 'Mumford & Sons');
+    $r = resolve(artist => 'Earth, Wind & Fire', album => 'Rushmere', hosted => {}, credit_mbids => [ 'ewf-1' ],
+                 catalogue => [ { artist => 'Fire', title => 'Rushmere', id => 'f1', found_by => [ 'fire' ] } ]);
+    is('"Earth, Wind & Fire", ONE MBID: another act "Fire" is never searched, so never matched',
+       $r->{items} . ' / ' . $qs->($r), '0 / Earth, Wind & Fire');
+    $r = resolve(artist => 'Andy Bell & Masal', album => 'Common Primitives', hosted => {},
+                 credit_mbids => [ 'andy-1', 'masal-1' ],
+                 catalogue => [ { artist => 'Andy Bell', title => 'Common Primitives', id => 'q-cp', found_by => [ 'masal' ] } ]);
+    is('"Andy Bell & Masal", TWO MBIDs: the names are searched and it MATCHES',
+       $r->{items} . ' / ' . $qs->($r), '1 / Andy Bell & Masal | Andy Bell | Masal');
+    $r = resolve(artist => 'Mumford & Sons', album => 'Rushmere', hosted => {});
+    is('CONTROL: no MBID list passed -> the string split stands, as before', $qs->($r), 'Mumford & Sons | Mumford | Sons');
+    $r = resolve(artist => 'Mumford & Sons', album => 'Rushmere', hosted => {}, credit_mbids => [ '', undef ]);
+    is('...and a list with no real MBID in it reads as not known', $qs->($r), 'Mumford & Sons | Mumford | Sons');
+
+    no strict 'refs';
+    my $CM = \&{"${BR}::_creditMbids"};
+    use strict 'refs';
+    my $j = sub { my $l = $_[0]; ref $l eq 'ARRAY' ? join(',', @$l) : '(undef)' };
+    is('_creditMbids: a For You / All Releases rel answers its own artist_mbids',
+       $j->($CM->({ artist_mbids => [ 'a', 'b' ] })), 'a,b');
+    is('...a Trending rel answers credit_mbids, not its one primary artist_mbids',
+       $j->($CM->({ artist_mbids => [ 'a' ], credit_mbids => [ 'a', 'b' ] })), 'a,b');
+    is('...a Trending rel whose credit is NOT known answers undef, never the primary MBID',
+       $j->($CM->({ artist_mbids => [ 'a' ], credit_mbids => undef })), '(undef)');
+
+    # The Trending / People You Follow chain: stats row -> aggregate -> rel.
+    no strict 'refs';
+    my $parse = \&{"${API}::_parseTopReleaseGroups"};
+    my $agg   = \&{"${BR}::_aggregateAlbums"};
+    my $tRel  = \&{"${BR}::_trendingAlbumRel"};
+    use strict 'refs';
+    my $rows = $parse->({ payload => { release_groups => [
+        { release_group_name => 'Common Primitives', release_group_mbid => 'RG-1', artist_name => 'Andy Bell & Masal',
+          artist_mbids => [ 'ANDY-1', 'MASAL-1' ], listen_count => 3 },
+        { release_group_name => 'Wild Ones', release_group_mbid => 'RG-2', artist_name => 'Blank & Jones',
+          artist_mbids => [ 'BJ-1' ], listen_count => 2 },
+        { release_group_name => 'Unmapped', artist_name => 'X & Y', listen_count => 1 } ] } });
+    is('the stats row keeps EVERY credited MBID (lower-cased)', $j->($rows->[0]{credit_mbids}), 'andy-1,masal-1');
+    is('...and its primary artist_mbid is unchanged', $rows->[0]{artist_mbid}, 'andy-1');
+    is('...a row with no MBIDs gets an empty list', $j->($rows->[2]{credit_mbids}), '');
+    my $data = $agg->([ 'u1', 'u2' ], { u1 => [ $rows->[2] ], u2 => [ @$rows ] });
+    my %by = map { ($_->{title} => $_) } @$data;
+    is('the aggregate carries the credit', $j->($by{'Common Primitives'}{credit_mbids}), 'andy-1,masal-1');
+    is('...an empty list is NOT carried (not known)', $j->($by{'Unmapped'}{credit_mbids}), '(undef)');
+    my $rel = $tRel->($by{'Common Primitives'});
+    is('the Trending rel: artist_mbids stays the ONE primary (the blocked-artist filter reads it)',
+       $j->($rel->{artist_mbids}), 'andy-1');
+    is('...and credit_mbids holds the whole credit', $j->($CM->($rel)), 'andy-1,masal-1');
+    is('...Blank & Jones: one MBID, so one artist', scalar(@{ $CM->($tRel->($by{'Wild Ones'})) }), 1);
+    is('...a credit not known stays not known on the rel', $j->($CM->($tRel->($by{'Unmapped'}))), '(undef)');
+}
+
 section('5. the wiring — the halves a driven resolver cannot see');
 {
     for my $svc (qw(_searchQobuz _searchBandcamp _searchTidal _searchDeezer _searchSpotify)) {
@@ -374,6 +619,7 @@ section('5. the wiring — the halves a driven resolver cannot see');
     my @calls = $BSRC =~ /(_findPlayable\(\$client, sub \{.*?\n\s*\}, [^;]*;)/sg;
     is('three _findPlayable call sites', scalar(@calls), 3);
     is('...and every one passes the artist MBID', scalar(grep { /artist_mbid/ } @calls), 3);
+    is('...and every one passes the credit\'s MBIDs', scalar(grep { /_creditMbids\(\$rel\)|\{credit_mbids\}\)/ } @calls), 3);
 }
 
 # ===========================================================================

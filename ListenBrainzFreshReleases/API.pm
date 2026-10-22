@@ -3222,7 +3222,7 @@ sub getUserTopRecordings {
 }
 
 # Public per-user top release groups (albums). $onDone gets: { release_group_mbid,
-# title, artist, artist_mbid, caa_id, caa_release_mbid, listen_count }.
+# title, artist, artist_mbid, credit_mbids, caa_id, caa_release_mbid, listen_count }.
 sub getUserTopReleaseGroups {
     my ($class, $user, %args) = @_;
     _getUserStats('release-groups', 'rg', \&_parseTopReleaseGroups, $user, %args);
@@ -3276,6 +3276,11 @@ sub _parseTopReleaseGroups {
             title              => $title,
             artist             => $r->{artist_name} // '',
             artist_mbid        => lc(_primaryArtistMbid($r) // ''),
+            # EVERY artist in the credit, for _findPlayable's joint-credit test alone
+            # (one MBID = one artist, even "Blank & Jones"). Not artist_mbids: that key
+            # on a release feeds the blocked-artist filter, which this must not widen.
+            credit_mbids       => [ map { lc } grep { defined && length }
+                                    @{ ref $r->{artist_mbids} eq 'ARRAY' ? $r->{artist_mbids} : [] } ],
             caa_id             => $r->{caa_id},
             caa_release_mbid   => $r->{caa_release_mbid} // '',
             listen_count       => ($r->{listen_count} // 0) + 0,

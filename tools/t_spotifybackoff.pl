@@ -304,7 +304,15 @@ section("3. a refused search does not spend a retry attempt — and still conver
         or die "no MISS_RETRY_SCHEDULE\n";
     eval "package B; use constant MISS_RETRY_SCHEDULE => [$sched];"; die $@ if $@;
 }
-install_constants('B', SPOTIFY_FREE_PASSES => $PASSES);
+install_constants('B', SPOTIFY_FREE_PASSES => $PASSES,
+    # _findPlayable splits a joint credit (2026-10-16): lifted, not retyped. The
+    # artist driven here has no parts, so the pass under test is unchanged.
+    CREDIT_PARTS_MAX => constant_of($src, 'CREDIT_PARTS_MAX'),
+    VA_MBID          => "'" . constant_of($src, 'VA_MBID') . "'");
+{
+    my $api = slurp(File::Spec->catfile($ROOT, 'ListenBrainzFreshReleases', 'API.pm'));
+    eval 'package Plugins::ListenBrainzFreshReleases::API; ' . grab($api, 'splitArtistCredits'); die $@ if $@;
+}
 eval 'package B; no strict "vars"; ' . grab($src, '_missRetryAt')
                                      . grab($src, '_findPlayable'); die $@ if $@;
 my $RUNGS = scalar @{ B::MISS_RETRY_SCHEDULE() };

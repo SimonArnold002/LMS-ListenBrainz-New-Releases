@@ -50,6 +50,131 @@ built. If this section is still here after that work ships, or the plan changes,
   off the handler and so remove the trap above, a cold size cut from the cached unsized cover, and the dead
   per-group code in `_coverLaunch`.
 
+## Joint-credit names searched on a clean miss — BUILT as 1.0.38, 2026-10-16 (NOT installed, NOT committed)
+
+Ledger index row and §A2 `STREAMING ALIAS PASS` (AMENDED 2026-10-16) point here.
+
+- **Field case (Simon, 2026-10-16):** "Andy Bell & Masal – Common Primitives (2026)" showed no streaming
+  match. *"its under both name in MB and Qobuz we need to look to add this ability as its in dsc and we use in
+  bandcamp matching now"*; then *"its in qobuz under each artist"* and *"i can see it in qobuz plugin"*.
+- **Measured before changing anything (rig, Dining Room browse only, LBF log at INFO for the run, then WARN):**
+  - MusicBrainz (public API): release group 86d936b7, artist credit "Andy Bell" (5946e805) + " & " + "Masal"
+    (2fea569c), first released 2026-10-09. The mirror does not have it (frozen at install).
+  - LBF's search, after a forced "Refresh streaming matches" (lbf:stream:29, services `qobuz,bandcamp`):
+    `play-via 'andy bell and masal': no match; retrying with 1 other name(s) for the artist`, then
+    `no match on any service [alias pass]`. No "0 results" line, so Qobuz answered the joint string and nothing
+    in its answer matched; the alias pass re-sent the SAME string (it widens matching, not the search).
+  - Deezer's public API, for comparison: the joint string finds the album at rank 1, so the joint search is
+    not wrong everywhere; it is Qobuz's search that drops it. Qobuz was NOT searched by hand (its menu search
+    writes to Simon's own search history).
+- **The change (`Browse::_findPlayable`):**
+  1. `@parts` = `API::splitArtistCredits($artist)` minus the full credit (THE one collab splitter, as the
+     manual Bandcamp search and `getReleaseGroupByName` use), parts under 2 characters dropped, at most
+     `CREDIT_PARTS_MAX` (3), none for a Various Artists credit. **Since 2026-10-22 only for a credit of
+     SEVERAL artists** (the credit's MBID count, code review item 2 below): the splitter alone breaks "&" bands.
+  2. **First pass unchanged**: the credit as given, one search per service, the service answering the pass
+     directly as before.
+  3. **The second pass (still ONE, still clean misses only)** runs when the community API gives other names
+     OR the credit has parts. Its searches per service: the credit again only when there are other names to
+     match its results against (with none it would repeat the first answer), plus each part. The service
+     settles once all its searches answer: the union of matches (one row per album id); no match and any
+     search unanswered = inconclusive (Spotify's 'refused' tag carried); else a clean miss. Each search counts
+     once even if its adapter answers and then dies.
+  4. **An alias lookup that FAILS no longer stops the parts**: the pass still runs, carrying the failure, so a
+     miss stays inconclusive (retry schedule) exactly as before and a hit is a hit.
+  5. Matching is untouched: every result faces `_albumMatchesAlt` against the FULL credit and the title.
+- **Cost (Simon's no-added-time rule):** nothing on a first-pass match or a one-MBID credit (since 2026-10-22;
+  before that, an "&" band's miss was split too). On a CLEAN
+  miss of a joint credit: up to 3 more searches per enabled service, in parallel inside the second pass. When
+  the artist has other names (the field case) that pass already ran, so no added round; with no other names a
+  joint-credit miss now gets one round it did not have (the parts searched in parallel). Spotify refusals are
+  still noted by the adapter itself (`_noteSpotifyRefusal`), so the warm's back-off sees them.
+- **Not changed, known:** the TRACK path (`_findPlayableTrack`) still searches the credit only (no track
+  report). **No `lbf:stream:` bump** (the §A2 reasoning: only misses change, a miss is cached a day); a miss
+  already cached (this release on the rig) needs "Refresh streaming matches" or the day to pass.
+- **Tests:** `t_aliasmatch.pl` 64 -> 92 (section 4b: the field case through the real `_findPlayable` with a
+  fixture service that returns an album only to the queries that find it; control matched on the first pass;
+  no-names, failed-lookup, genuine-miss, wrong title, another act, one search failing, Spotify refusal, the
+  cap, a one-letter part, "Belle and Sebastian" not split, VA, bytes vs chars, answer-then-die). 13 of 13
+  mutants caught (no parts, credit re-sent, no dedupe, failure not carried, old gate, any failure =
+  inconclusive, refusal tag dropped, no cap, no length filter, VA split, encoding ignored, no once-guard,
+  parts in the first pass); the length-filter mutant first SURVIVED because the fixture "Andy Bell & X" never
+  yields a one-letter part (`splitArtistCredits` reads a bare "x" as a separator), fixed to "& Q".
+  `t_detailflight.pl` and `t_spotifybackoff.pl` lift `_findPlayable` too and gained `VA_MBID`,
+  `CREDIT_PARTS_MAX` and the real `splitArtistCredits`. All 40 suites exit 0.
+- **LIVE CHECK owed after install:** Refresh streaming matches on "Andy Bell & Masal – Common
+  Primitives" (W/C 5 Oct): the log reads `retrying with 1 other name(s) for the artist and the credit's names
+  'Andy Bell', 'Masal'` and the release matches on Qobuz; a joint credit that matches on the joint string
+  logs no second pass.
+- **CODE REVIEW 2026-10-21** (scope: the uncommitted 1.0.38 tree; `origin/dev..HEAD` empty). **ALL FIVE
+  FINDINGS FIXED 2026-10-22, in the tree, NOT in the 1.0.38 zip (Simon); each verified by a run first.** The
+  fix code is open to review.
+  1. **FIXED 2026-10-22 (Simon: "lets do that"), in the tree, NOT in the 1.0.38 zip.** `STREAM_SVC_TIMEOUT` in
+     the multi-query path: the per-service timer called `$settle->(undef)`, which dropped matches already in
+     `@got`. That broke this section's own rule (a match is a match; a miss is inconclusive only when NOTHING
+     matched). REPRODUCED first through the real `_findPlayable` (field case, "Masal" never answering: 0 rows,
+     cached as an inconclusive miss). Fix: the multi-query path sets `$onTimeout`, and the timer calls it in
+     place of `$settle->(undef)`; both endings share `$finish` (the deduped union if anything matched, else
+     inconclusive with the `refused` tag; a timeout is inconclusive even with no failure). The single-query
+     path is unchanged. `t_aliasmatch.pl` 92 -> 97 (fixture `hang` + `resolve(fire => N)`); mutants: the old
+     timer -> 3 red, timeout read as all-answered -> 1 red, no dedupe -> 4 red; splitting the tag branch
+     survives and is EQUIVALENT (`$tag` is set only with `$failed`). All 40 suites exit 0. The fix code is
+     open to review.
+  2. **FIXED 2026-10-22 (Simon: "yes"), in the tree, NOT in the 1.0.38 zip.** Verified first: through the real
+     `_findPlayable`, a matched album sends 1 search (Simon's point, the split is miss-only, holds), but a
+     MISS of "Mumford & Sons" sent `Mumford & Sons | Mumford | Sons`, and a fixture act "Fire" with the same
+     title matched "Earth, Wind & Fire" and was cached 7 days. **Fix: the credit's MBID count decides**
+     (`_findPlayable` 10th argument `$creditMbids`, read through `_creditMbids($rel)`): exactly ONE = one
+     artist, no names searched; 2+ = split; none / not passed = not known, the string split stands. MEASURED on
+     ListenBrainz 2026-10-22: per-user stats give "Blank & Jones", "dZihan & Kamien" ONE MBID and "Danger
+     Mouse & Daniele Luppi" two; this week's fresh releases (2,099): 346 credits the splitter breaks, 71 of them
+     ONE MBID (King Gizzard & the Lizard Wizard, Chase & Status, Wren & Wilde, "X:IN", "Coy-X") now whole, 275
+     collaborations still split (Andy Bell & Masal: 2), 0 with none. **Why `credit_mbids`, not
+     `artist_mbids`, on Trending / People You Follow:** those rels carry ONE primary `artist_mbids` on purpose
+     (`_primaryArtistMbid`), and `_isBlocked` / `_isVA` / the genre and artist-meta readers read that key, so
+     widening it would change which trending rows a block hides. The full list rides beside it:
+     `_parseTopReleaseGroups` -> `_aggregateAlbums` (an empty list is not carried) -> the trending gate's call
+     and `_trendingAlbumRel`, whose `credit_mbids` is present even when undef so `_creditMbids` never falls
+     back to the one primary MBID. For You / All Releases (DB column, full list) and MuSpy (one artist object)
+     answer from `artist_mbids`. Cached `lbf:userstats:rg:` / `lbf:trending:albums:4:` rows predate the field
+     and read as not known (the old split) until rebuilt; no key bumped. `_parseTopRecordings` (tracks) is
+     untouched: the track path has no name search. Tests: `t_aliasmatch.pl` 97 -> 115 (section 4c + one
+     wiring check); 8 mutants, each red (count ignored, no fallback, not parsed, not aggregated, not on the
+     rel, helper falls back to the primary, gate drops the list, empty list carried); `t_detailwarm.pl` lifts
+     `_creditMbids`. All 40 suites exit 0. The fix code is open to review. The original finding:
+     `@parts` splits single-act band names. `splitArtistCredits` breaks on & , + x with vs (measured with the
+     shipped splitter: "Mumford & Sons" -> Mumford | Sons, "Earth, Wind & Fire" -> Earth | Wind | Fire, "Kool &
+     the Gang" -> Kool | the Gang, "Lil Nas X" -> Lil Nas). "Band names stay whole" and "nothing on a
+     single-artist credit" above hold for a bare "and" only, so every clean miss of such a band costs up to 3
+     more searches per service. A wrong match through the shared `_artistMatch` token subset ("fire" in "earth
+     wind and fire") is possible, but no real album has been named. Proposed: split only when the release
+     carries 2+ `artist_mbids` (the detail page and DetailWarm callers have the list but pass `[0]`; trending
+     carries one MBID).
+  3. **FIXED 2026-10-22.** The `@got` union was in answer-ARRIVAL order, so when two album ids match through
+     different queries, the first (primary, cached) row depended on timing. VERIFIED through the real
+     `_findPlayable`: two editions (HIRES by "Andy Bell", CD by "Masal") cached `HIRES, CD`, and `CD, HIRES`
+     with the answers reversed. Fix: each query's matches go in its own `@slot[$k]`; `$finish` reads them in
+     query order. Tests: fixture `defer` + `resolve(release => 'order'|'reverse')`, both read `HIRES, CD`;
+     the old `push` -> 1 red.
+  4. **FIXED 2026-10-22 (prose).** The `CREDIT_PARTS_MAX` comment and `_findPlayable`'s called it
+     getReleaseGroupByName's cap. VERIFIED: on "A1 & B2 & C3 & D4" that one keeps `A1 & B2 & C3 & D4 | A1 |
+     B2` (3 terms counting the credit, 2 names), this one `A1 | B2 | C3` (3 names). Both comments now say so;
+     no behaviour changed.
+  5. **FIXED 2026-10-22.** `t_aliasmatch.pl` "the second-pass searches all carry the other names" checked only
+     `ref eq 'ARRAY'`. VERIFIED: a mutant handing every second-pass adapter `[]` passed all 115. Now it asserts
+     the content (`(none) / andy bell / andy bell / andy bell`), plus a behavioural case ("Oh Sees & Masal",
+     alias Osees, matched only through the names in a pass with parts); the `[]` mutant -> 2 red.
+     `t_aliasmatch.pl` 115 -> 118; the timeout and dedupe mutants re-run, still red; all 40 suites exit 0.
+  **CLEARED, with the reason:** a part search with zero raw results reading inconclusive (`_emptyResultIsError`,
+  FIX 1, the same rule as the first pass); no part search after an inconclusive first pass (§A2 `STREAMING ALIAS
+  PASS`, clean misses only); the added round overrunning `DETAIL_TIMEOUT` (the Cost bullet above records the
+  round, and artists with other names have run the same path since 0.9.219); 4 parallel Spotify searches per
+  album (counted in Cost; always-on pacing declined, §A2 `## Spotify back-off —`; a refusing Spotify answers
+  empty, so the first pass is inconclusive and no second pass runs); the `@q == 1` path reading a defined
+  non-array answer as a clean miss where the multi path reads a failure (no writer: `_searchQobuz`, `_searchTidal`,
+  `_searchDeezer` and `_searchSpotify` call back only with `undef`, `[]` or a list, read 2026-10-21); `@parts`
+  computed before the cache-hit return (one regex split, no I/O).
+
 ## Cache priority refactor — working tree, 2026-09-08
 
 Current user direction: artwork and core cached data first; **only Last.fm** genre
@@ -1445,7 +1570,8 @@ because line numbers rot on the next edit.
 | 0.9.219 review: NO findings — records what was checked (both queues, callers, alias pass, tracklists, Diag) and one ruled-out candidate (`$live` before a queued send). Not a suppression | C | `CLOSED IN THE 0.9.219 REVIEW —` |
 | `WARM_HOUR` stays 05:00 local — 03:30 (and "N hours after restart") asked for, costed, declined | A2 | `WARM_HOUR STAYS AT 05:00 LOCAL` |
 | One MusicBrainz queue + one community-API queue; Trending album search community-API ONLY; tracklists ListenBrainz-first (edition may differ ~1 in 10, accepted) | A2 | `ONE MUSICBRAINZ QUEUE, ONE COMMUNITY-API QUEUE` |
-| Streaming album match retries joint-credit parts and community-API aliases (ONE pass, clean misses only, tracks not covered); radio name lookup community API only, no MB fallback | A2 | `STREAMING ALIAS PASS` |
+| Streaming album match retries joint-credit parts and community-API aliases (ONE pass, clean misses only, tracks not covered); since 2026-10-16 that pass also SEARCHES each name in OUR joint credit ("Andy Bell & Masal" -> "Andy Bell", "Masal"; at most 3, not first pass, not VA); radio name lookup community API only, no MB fallback | A2 | `STREAMING ALIAS PASS` |
+| 1.0.38 code review 2026-10-21: ALL 5 findings FIXED 2026-10-22 (tree, not in the zip): timeout keeps found matches, the split needs 2+ credit MBIDs (`_creditMbids`), union in query order (`@slot`), `CREDIT_PARTS_MAX` comment, alts test asserts content; 6 candidates CLEARED with reasons (empty part search, inconclusive first pass, `DETAIL_TIMEOUT`, parallel Spotify searches, `@q == 1` non-array answer, `@parts` before the cache hit) | top | `CODE REVIEW 2026-10-21` |
 | Connection Check failing ~3 min after a restart, and the server being slow then — NOT reproduced; the slowdown is server-wide and NOT attributable to LBF | B | `CONNECTION CHECK RIGHT AFTER A RESTART` |
 | 1.0.1 review: cached tracks arming paced timers, and the free pass keyed on the window instead of the refusal — both fixed in 1.0.2, installed. Closes those two defects only; `$pumping`, `$gapTimer` and the `'refused'` tag are open to review | C | `CLOSED IN THE 1.0.1 REVIEW —` |
 | 1.0.2 review: the follow-feed and trending warms were unpaced — `paced => $warm` (read at entry, before the detach), built and INSTALLED 1.0.3. Closes that defect only; the `$warm` reads are open to review | C | `CLOSED IN THE 1.0.2 REVIEW —` |
@@ -1643,6 +1769,13 @@ always with its reason, and those stay suppressed. The code a fix added is new a
   - **Not covered, known:** the TRACK path (`_findPlayableTrack` — playlists, DSTM) has no alias pass.
     Raise it only with a real track that failed.
   - **UNPROVEN LIVE.** Guard `tools/t_aliasmatch.pl` (61, anti-tested seven ways).
+  - **AMENDED 2026-10-16 (Simon): the same pass SEARCHES each name in OUR joint credit** (`@parts` in
+    `_findPlayable`, `CREDIT_PARTS_MAX` 3). The steps above split the SERVICE's credit when MATCHING; this
+    splits ours when SEARCHING. Field case: "Andy Bell & Masal – Common Primitives"; Qobuz files it under each
+    artist and its search for the joint string never returns it. Full record: section
+    `## Joint-credit names searched on a clean miss`. **Since 2026-10-22 only when the credit carries 2+
+    artist MBIDs** (`_creditMbids`; one MBID = a band such as "Mumford & Sons", never split; none = the string
+    split): code review item 2 there.
 - **The hosted API is not a genre backend.** The ARTIST tier was built in 0.9.162
   and REMOVED in 0.9.173 at ~2% coverage. Only the ALBUM route survives, detail
   page only. Do not propose reinstating the artist tier.
@@ -2605,6 +2738,14 @@ script as a `<meta refresh>` redirect to `README.html`. **Don't hand-edit `READM
 part of the plugin zip, so no zip rebuild / sha bump is needed when they change.
 
 ## Current Version
+
+**1.0.38** — built 2026-10-16 (zip sha a0c683e9), NOT installed, NOT committed. One change on top of
+1.0.37: on a clean miss, the second streaming pass also SEARCHES each name in a joint credit (section
+`## Joint-credit names searched on a clean miss`; Simon, "Andy Bell & Masal – Common Primitives"). The build:
+57 entries (the same list as 1.0.37), 760,064 bytes; the unzipped archive diffs identical to the tree;
+`t_aliasmatch` (92), `t_loads` (22), `t_spotifybackoff` (100) and `t_detailflight` (14) pass against the
+extracted Browse.pm; all 40 suites exit 0 on the bumped tree. `DEV_BUILD` 0, `RESET_CACHE_ON_BUILD` 0, no
+key version bumped: caches preserved, so a miss already cached needs "Refresh streaming matches" (or a day).
 
 **1.0.37** — built 2026-10-16 (zip sha 49a4d286), committed to dev with 1.0.36 (which was never committed on
 its own) as f2e0e33, NOT pushed, **INSTALLED 2026-10-16 (restart 12:17:24). Install VERIFIED LIVE; the
@@ -4513,6 +4654,14 @@ album-ENDPOINT-only and absent from search responses — true for Qobuz/Tidal/De
 for Spotify**, whose search payload genuinely carries `total_tracks` and whose `normalize()` keeps
 it. Spotify is **the one service whose SEARCH result feeds the count chain**. Both comment sites
 now say so; don't "clean up" that field as dead code.
+**CORRECTED 2026-10-21 (seen live through Pitchfork Reviews 1.0.3): "true for Qobuz" is WRONG.**
+Qobuz `catalog/search` album rows DO carry `tracks_count` (and `duration`): PFR sizes its Qobuz
+matches from the raw search hash alone (Discography's `_candSize`), and on the live feed 7 Qobuz-
+matched rows were offered a same-titled single by size, with Troye Sivan's row moving to the album.
+Discography's own comment says the same (Deezer `/search/album` carries `nb_tracks` + `record_type`
+too). The 0.9.143 `&tc=` test that concluded "absent" was confounded: LBF also sent `&rt=`, which LL
+lets win over a count. TIDAL search is still unobserved. The `_attachFavUrl` code comment repeating
+the claim is owed a correction at LBF's next build; behaviour is unaffected (no `&tc=` is sent).
 
 **Spotty's own `favorites_url` is PRESERVED** — Spotify returns early from `_attachFavUrl`, the
 only service that does. Spotty's `album()` extracts the id with a greedy `/album:(.*)/`, so the
