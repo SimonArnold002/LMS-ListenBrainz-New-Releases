@@ -2914,7 +2914,7 @@ sub _buildAlbumsData {
                                         else { $pump->(); }
                                     }
                                 }, $a->{artist}, $a->{title}, '', $force, $a->{year}, $a->{type}, $a->{artist_mbid},
-                                   $a->{credit_mbids});
+                                   $a->{credit_mbids}, $a->{release_group_mbid});
                             }
                             $pumping = 0;
                         };
@@ -4604,7 +4604,8 @@ sub _warmReleaseDetails {
             };
             $finish->();
         }, $artist, $album, $mbid, undef, $year, $rel->{release_group_primary_type},
-           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef), _creditMbids($rel));
+           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef), _creditMbids($rel),
+           $rel->{release_group_mbid});
     };
     # The tracklist is cached by API::getTracklist (ListenBrainz by release group,
     # MusicBrainz for the exact release only when ListenBrainz has none), and
@@ -7438,7 +7439,8 @@ sub _releaseDetail {
             $pending--;
             $finish->();
         }, $artist, $album, $mbid, undef, $year, $rel->{release_group_primary_type},
-           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef), _creditMbids($rel));
+           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef), _creditMbids($rel),
+           $rel->{release_group_mbid});
     }
 
     # Genres — the SAME source the lists use, so the detail page can no longer
@@ -8161,7 +8163,7 @@ sub _creditMbids {
 }
 
 sub _findPlayable {
-    my ($client, $callback, $artist, $album, $mbid, $force, $year, $type, $artistMbid, $creditMbids) = @_;
+    my ($client, $callback, $artist, $album, $mbid, $force, $year, $type, $artistMbid, $creditMbids, $rg) = @_;
 
     my $albumNorm  = _norm($album);
     my $artistNorm = _norm($artist);
@@ -8244,6 +8246,35 @@ sub _findPlayable {
         splice(@parts, CREDIT_PARTS_MAX) if @parts > CREDIT_PARTS_MAX;
     }
 
+    # A NAME SEARCH'S MATCH MUST BE THE SAME SIZE AS THE RELEASE (2026-10-22, Simon:
+    # "compare the track listing given for the release to streaming, do they match").
+    # A search for one name of the credit returns that artist's whole catalogue, and
+    # the title rule cannot tell a release from an older one of the same name:
+    # _norm drops brackets, so "Stakes Is High (J Dilla remix)" (1 track, De La Soul
+    # feat. Mos Def & Truth Enola) matched De La Soul's 1996 album (18 and 41 tracks
+    # on Deezer), and Sound Rush ft. Armin van Buuren's 1-track single matched Armin's
+    # 5- and 7-track "In and Out of Love" albums. MEASURED on this week's feed (258
+    # credits with 2+ MBIDs, Deezer's public search, track counts from ListenBrainz
+    # or MusicBrainz): 186 name hits filed under one of our artists; counts in
+    # different size classes rejected 13, none of them with equal counts, where the
+    # services' type labels would have rejected 17, 5 of them the right release.
+    # Our count is the release's tracklist (API::peekTracklist, read when a name hit
+    # arrives, never fetched); theirs is the count the search result already carries
+    # (`_ctc`). Either unknown = keep, as before. The whole credit's own search is
+    # never checked: only a NAME search reaches another release of one artist.
+    my $ourSize;
+    my $sizeKeep = sub {
+        my ($items, $svc) = @_;
+        return $items unless ref $items eq 'ARRAY' && @$items;
+        $ourSize //= _sizeClass(_tracklistTotal(
+            eval { Plugins::ListenBrainzFreshReleases::API->peekTracklist($rg, $mbid) }));
+        return $items unless $ourSize;
+        my @keep = grep { my $s = _sizeClass($_->{_ctc}); !$s || $s eq $ourSize } @$items;
+        $log->info("play-via $svc: dropped " . (@$items - @keep) . " name-search match(es) of another size ($ourSize wanted)")
+            if @keep != @$items;
+        return \@keep;
+    };
+
     # Bandcamp is deliberately NOT auto-searched: its plugin search is
     # cookie-dependent / often broken AND does heavy SYNCHRONOUS response-parsing
     # that blocks the event loop when it returns data (confirmed by loop-stall
@@ -8321,6 +8352,8 @@ sub _findPlayable {
         # to match its results against (with none, the first pass's answer would just
         # repeat), plus each name in a joint credit.
         my @queries = !$alts ? ($artist) : ((@$alts ? ($artist) : ()), @parts);
+        # Where the NAME searches start in @queries: their matches face $sizeKeep.
+        my $firstName = !$alts ? scalar(@queries) : (@$alts ? 1 : 0);
 
         my $store = sub {
             my ($items, $win) = @_;
@@ -8457,8 +8490,8 @@ sub _findPlayable {
 
             # Per-service timeout → inconclusive (not a confirmed miss) so a slow/hung
             # service retries soon rather than caching a false no-match for the day.
-            # A pass of several queries sets $onTimeout, so the matches its answered
-            # queries already found are kept rather than dropped (code review 2026-10-21).
+            # Every pass sets $onTimeout below, so the matches its answered queries already
+            # found are kept rather than dropped (code review 2026-10-21).
             my $onTimeout;
             $svcTimer = Slim::Utils::Timers::setTimer(undef, time() + STREAM_SVC_TIMEOUT, sub {
                 return if $settled;
@@ -8468,42 +8501,38 @@ sub _findPlayable {
             });
 
             my @q = map { $spell->($_, $a->{query_enc}) } @queries;
-            unless (@q) { $settle->([]); next; }   # unreachable: a second pass always has a query
-            # One query (every first pass, and a second pass with nothing to split):
-            # the service answers the pass directly, exactly as before.
-            if (@q == 1) {
-                eval { $a->{run}->($client, $q[0], $artistNorm, $albumNorm, $svc, $settle, $album, $alts); 1 } or do {
-                    $log->warn("play-via $svc failed: $@");
-                    $settle->(undef);
-                };
-                next;
-            }
-            # Several: the service settles once every query has answered, with the
-            # union of their matches (one row per album id). No match anywhere and any
-            # query unanswered = inconclusive, carrying Spotify's 'refused' tag if a
-            # refusal was among them; otherwise a clean miss. Each query answers once:
-            # an adapter that calls back and then dies cannot count twice. The timeout
-            # settles the same way with what has answered so far: a match found is a
-            # match, and with none the still-unanswered queries make it inconclusive.
-            # Each query's matches go in ITS OWN slot and the union reads them in query
-            # order, so the first row (the primary, the one cached) does not depend on
-            # which answer arrived first (code review 2026-10-21).
+            # ONE PATH for one query and for several (code review 2026-10-22, finding 6:
+            # a separate one-query path had drifted from this one, and the name-search
+            # size check had to be written into both). The service settles once every
+            # query has answered, with the union of their matches. No match anywhere and
+            # any query unanswered = inconclusive, carrying Spotify's 'refused' tag if a
+            # refusal was among them; otherwise a clean miss. Each query answers once: an
+            # adapter that calls back and then dies cannot count twice. The timeout settles
+            # the same way with what has answered so far: a match found is a match, and with
+            # none the still-unanswered queries make it inconclusive. Each query's matches go
+            # in ITS OWN slot and the union reads them in query order, so the first row (the
+            # primary, the one cached) does not depend on which answer arrived first (code
+            # review 2026-10-21). An album a LATER query finds again is dropped; repeats
+            # inside one answer are left as the service sent them, so a one-query pass hands
+            # on exactly what its adapter answered, as the old one-query path did.
             my $left = scalar @q;
             my (@slot, $failed, $tag);
             my $finish = sub {
                 my ($timedOut) = @_;
-                my @got = map { @{ $_ || [] } } @slot;
-                if (@got) {
-                    my %seen;
-                    $settle->([ grep { !defined $_->{_albumid} || !$seen{ $_->{_albumid} }++ } @got ]);
+                my (%seen, @got);
+                for my $s (@slot) {
+                    my @mine = @{ $s || [] };
+                    push @got, grep { !defined $_->{_albumid} || !$seen{ $_->{_albumid} } } @mine;
+                    $seen{ $_->{_albumid} } = 1 for grep { defined $_->{_albumid} } @mine;
                 }
+                if (@got)                    { $settle->(\@got) }
                 elsif ($failed || $timedOut) { $settle->(undef, $tag) }
                 else                         { $settle->([]) }
             };
             $onTimeout = sub { $finish->(1) };
             my $one = sub {
                 my ($k, $res, $t) = @_;
-                if (ref $res eq 'ARRAY') { $slot[$k] = $res }
+                if (ref $res eq 'ARRAY') { $slot[$k] = $k >= $firstName ? $sizeKeep->($res, $svc) : $res }
                 else { $failed++; $tag = 'refused' if ($t // '') eq 'refused' }
                 return if --$left;
                 $finish->(0);
@@ -8516,6 +8545,7 @@ sub _findPlayable {
                     $cb->(undef);
                 };
             }
+            $finish->(0) unless @q;   # no query at all (no pass builds one): a clean miss, as before
         }
     };
     $runPass->($runPass, undef);
@@ -8831,18 +8861,17 @@ sub _attachFavUrl {
         push @params, 'rt=' . $relType;
     }
 
-    # NO '&tc=' (the service track count) — 0.9.142 added one and 0.9.143 removed it again as
-    # measurably dead. The count fields (Qobuz tracks_count / Deezer nb_tracks / TIDAL
-    # numberOfTracks) are real, but they live on each service's per-ALBUM endpoint and are
-    # ABSENT from the SEARCH responses these matches come from, so nothing was ever sent.
-    # (Spotify is the ONE exception — its search payload really does carry total_tracks and
-    # Spotty's normalize() keeps it, which is why _candReleaseType reads it. It changes
-    # nothing here: Spotify returns early from this sub, keeping Spotty's own favorites_url.)
-    # Verified live rather than assumed: adding a 3-track MusicBrainz Single from a match row
-    # logged `rel=single` at insert on all three services, then LL's own check corrected it to
-    # `ep` (Qobuz 1.5 ms, Tidal 150 ms, Deezer 2-277 ms) — i.e. LL always did the work. Don't
-    # re-add this without ONE real end-to-end observation of a count arriving: every test
-    # written for it supplied the field itself, which is exactly how it shipped inert.
+    # NO '&tc=' (the service track count) — 0.9.142 added one and 0.9.143 removed it again.
+    # The reason given then, that search responses carry no count, is WRONG (corrected
+    # 2026-10-22): Qobuz `catalog/search` rows carry tracks_count (seen live through PFR 1.0.3,
+    # which sizes its matches from them), Deezer `/search/album` rows carry nb_tracks (every row
+    # of the 2026-10-22 measurement), and Spotify's carry total_tracks; TIDAL's numberOfTracks
+    # has not been seen in a search result. _candTrackCount reads all four for _findPlayable's
+    # name-search size check. The 0.9.143 test was confounded: it sent &rt= beside &tc=, and LL
+    # lets &rt= win over a count. What still holds is the outcome: LL takes the release type
+    # from &rt=, so a count here would change nothing it does. (Spotify returns early from
+    # this sub anyway, keeping Spotty's own favorites_url.) Re-add it only for something LL
+    # would use a count for that &rt= does not already decide.
     $fav .= '?' . join('&', @params) if @params;
     $it->{favorites_url} = $fav;
 }
@@ -8967,9 +8996,10 @@ sub _bcMatchItems {
 # otherwise the track count decides — a real ALBUM never has 1-2 tracks, so a low count is
 # a safe single signal, while a many-track album (even if mistyped) stays unflagged. Field
 # names verified per plugin: Qobuz tracks_count, Deezer nb_tracks, TIDAL numberOfTracks,
-# Spotify total_tracks. NOTE: unlike the old dead `&tc=` param, total_tracks is NOT inert —
-# Spotify is the one service whose SEARCH payload actually carries a count (normalize() keeps
-# it), so the count chain below genuinely fires from a Spotify search result. Don't remove it.
+# Spotify total_tracks. The count chain below genuinely fires from SEARCH results: Qobuz,
+# Deezer and Spotify search rows all carry their count (Spotty's normalize() keeps
+# total_tracks); TIDAL's has not been seen in one. (This said Spotify was the only one until
+# 2026-10-22 — wrong, see the &tc= note in _attachFavUrl.) Don't remove it.
 sub _candReleaseType {
     my ($album) = @_;
     return '' unless ref $album eq 'HASH';
@@ -8992,6 +9022,37 @@ sub _candReleaseType {
     return '' unless defined $tc && "$tc" =~ /^\d+$/;
     return 'single' if $tc <= 2;
     return '';   # 3+ tracks: don't presume EP-vs-album — only the single case matters here
+}
+
+# The track count a search result carries, or undef: the same four fields as above
+# (Qobuz tracks_count, Deezer nb_tracks, TIDAL numberOfTracks, Spotify total_tracks).
+# TIDAL's has not been seen in a search result, so a TIDAL candidate is usually undef,
+# which _findPlayable's size check reads as "keep".
+sub _candTrackCount {
+    my ($album) = @_;
+    return undef unless ref $album eq 'HASH';
+    my ($tc) = grep { defined && !ref && /^\d+$/ && $_ > 0 }
+               map { $album->{$_} } qw(tracks_count nb_tracks numberOfTracks total_tracks);
+    return $tc;
+}
+
+# Tracks in a tracklist as API::getTracklist shapes it ({ media => [ { tracks } ] }),
+# or undef when there is none.
+sub _tracklistTotal {
+    my ($tl) = @_;
+    return undef unless ref $tl eq 'HASH' && ref $tl->{media} eq 'ARRAY';
+    my $n = 0;
+    $n += scalar @{ $_->{tracks} } for grep { ref $_ eq 'HASH' && ref $_->{tracks} eq 'ARRAY' } @{ $tl->{media} };
+    return $n || undef;
+}
+
+# A track count's size class: single under 4, EP 4-6, album above (Discography's
+# _sizeFromCounts, counts only: a search result has no duration on most services).
+# undef for no count.
+sub _sizeClass {
+    my ($n) = @_;
+    return undef unless defined $n && "$n" =~ /^\d+$/ && $n > 0;
+    return $n < 4 ? 'single' : $n <= 6 ? 'ep' : 'album';
 }
 
 # Extract a release YEAR from a streaming service's RAW result hash — the LAST
@@ -9101,6 +9162,7 @@ sub _searchQobuz {
             }
             $item->{_albumid} = $album->{id};   # native id → ListenLater favurl (album:<id>)
             $item->{_ctype}   = _candReleaseType($album);   # album/single/ep — for the type filter
+            $item->{_ctc}     = _candTrackCount($album);   # its track count — for the name-search size check
             $item->{_year}    = _svcYear($album);           # service release year (trending date fallback)
             # The service's own ALBUM TITLE, for Listen Later's '&al=' (see _attachFavUrl).
             # Taken from the RAW album hash, never from the rendered node: `name`/`line1` are
@@ -9378,6 +9440,7 @@ sub _searchTidal {
             }
             $item->{_albumid} = $album->{id};   # native id → ListenLater favurl (album:<id>)
             $item->{_ctype}   = _candReleaseType($album);   # album/single/ep — for the type filter
+            $item->{_ctc}     = _candTrackCount($album);   # its track count — for the name-search size check
             $item->{_year}    = _svcYear($album);           # service release year (trending date fallback)
             # The service's own ALBUM TITLE, for Listen Later's '&al=' (see _attachFavUrl).
             # Taken from the RAW album hash, never from the rendered node: `name`/`line1` are
@@ -9445,6 +9508,7 @@ sub _searchDeezer {
             }
             $item->{_albumid} = $album->{id};   # native id → ListenLater favurl (album:<id>)
             $item->{_ctype}   = _candReleaseType($album);   # album/single/ep — for the type filter
+            $item->{_ctc}     = _candTrackCount($album);   # its track count — for the name-search size check
             $item->{_year}    = _svcYear($album);           # service release year (trending date fallback)
             # The service's own ALBUM TITLE, for Listen Later's '&al=' (see _attachFavUrl).
             # Taken from the RAW album hash, never from the rendered node: `name`/`line1` are
@@ -9531,6 +9595,7 @@ sub _searchSpotify {
             $item->{_albumid}  = $sid;
             $item->{_svctitle} = $album->{name};            # raw service title (name, not title, on Spotify)
             $item->{_ctype}    = _candReleaseType($album);  # album/single/ep — for the type filter (album_type)
+            $item->{_ctc}      = _candTrackCount($album);   # its track count — for the name-search size check
             $item->{_year}     = _svcYear($album);          # service release year (trending date fallback)
             push @out, $item;
         }

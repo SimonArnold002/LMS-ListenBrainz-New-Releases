@@ -112,10 +112,21 @@ is($answers[-1],'new','replacement flight answers from its own response');
     sub _llRelType { '' }
     sub _missRetryAt { $main::now+60 }
     sub _artistAltNames { $_[2]->([]) }   # the alias pass has nothing to add here
-    # _findPlayable splits a joint credit (2026-10-16); 'artist' has no parts, so
-    # nothing here changes, but the names must exist for the lifted body to compile.
-    use constant VA_MBID=>'89ad4ac3-39f7-470e-963a-56509c546377'; use constant CREDIT_PARTS_MAX=>3;
 }
+# _findPlayable splits a joint credit (2026-10-16); 'artist' has no parts, so
+# nothing here changes, but the names must exist for the lifted body to compile.
+# Lifted from Browse.pm, not retyped, so a change there cannot leave this suite
+# passing on a stale copy (as t_spotifybackoff.pl does).
+sub constant_of {
+    my ($name)=@_; open my $f,'<',"$FindBin::Bin/../ListenBrainzFreshReleases/Browse.pm" or die $!;
+    my $s=do {local $/;<$f>}; my ($v)=$s =~ /^use constant \Q$name\E\s*=>\s*([^;]+);/m or die "no constant $name\n";
+    $v =~ s{#.*$}{}; $v;
+}
+eval 'package B; use constant CREDIT_PARTS_MAX=>'.constant_of('CREDIT_PARTS_MAX').'; use constant VA_MBID=>'.constant_of('VA_MBID').';';die $@ if $@;
+unlike(do { open my $me,'<',"$FindBin::Bin/t_detailflight.pl" or die $!; local $/; <$me> },
+       qr/use constant (?:CREDIT_PARTS_MAX|VA_MBID)\s*=>\s*(?:\d|['"][0-9a-f])/,
+       'this suite retypes neither constant');
+like(B::VA_MBID(),qr/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/,'VA_MBID comes from Browse.pm as an MBID');
 eval 'package Plugins::ListenBrainzFreshReleases::API; '.grab('API','splitArtistCredits');die $@ if $@;
 eval 'package B; no strict "vars"; '.grab('Browse','_findPlayable');die $@ if $@;
 my @results;

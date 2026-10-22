@@ -50,7 +50,7 @@ built. If this section is still here after that work ships, or the plan changes,
   off the handler and so remove the trap above, a cold size cut from the cached unsized cover, and the dead
   per-group code in `_coverLaunch`.
 
-## Joint-credit names searched on a clean miss — BUILT as 1.0.38, 2026-10-16 (NOT installed, NOT committed)
+## Joint-credit names searched on a clean miss — BUILT as 1.0.38, 2026-10-16; review fixes 1.0.39 (committed dev 2d03d5f + 97809de, unpushed, 1.0.39 INSTALLED 2026-10-22); name-search size check 1.0.40 (built 2026-10-22, not committed, not installed)
 
 Ledger index row and §A2 `STREAMING ALIAS PASS` (AMENDED 2026-10-16) point here.
 
@@ -174,6 +174,127 @@ Ledger index row and §A2 `STREAMING ALIAS PASS` (AMENDED 2026-10-16) point here
   non-array answer as a clean miss where the multi path reads a failure (no writer: `_searchQobuz`, `_searchTidal`,
   `_searchDeezer` and `_searchSpotify` call back only with `undef`, `[]` or a list, read 2026-10-21); `@parts`
   computed before the cache-hit return (one regex split, no I/O).
+- **CODE REVIEW 2026-10-22 + THE NAME-SEARCH SIZE CHECK (`$sizeKeep`, `_candTrackCount`, `_tracklistTotal`,
+  `_sizeClass`, `_ctc`, `_findPlayable` 11th argument `$rg`). BUILT as 1.0.40 2026-10-22 (zip sha 1eeee23e,
+  with review findings 4 and 6 below), NOT committed, NOT installed** (Current Version has the build and the live
+  check owed). Review scope `origin/dev..HEAD` (2d03d5f, 97809de). Its finding 1 said a name search splits a
+  band inside a collaboration ("Zeal & Ardor & Carpenter Brut" -> Zeal | Ardor | Carpenter Brut) and another act
+  "Ardor" could match. **Simon corrected it: a name search finds the album filed under ONE OF OUR artists**, so
+  check the release against it: *"compare the track listing given for the release to streaming, do they match"*.
+  - **MEASURED 2026-10-22** (scripts in the session scratchpad; Deezer's public search, LBF's query order, a
+    Python approximation of `_norm`; our track counts from ListenBrainz, else MusicBrainz for the release): this
+    week's feed, 1,697 releases, **258 with 2+ credit MBIDs**. 107 found on the whole credit, **96 only by a
+    name**, 55 nowhere. Name hits filed under one of our artists: **186**; equal counts 160.
+  - **THE REAL WRONG MATCH IS ONE OF OUR ARTISTS' OTHER RELEASE OF THE SAME TITLE**, not another act: `_norm`
+    drops brackets, so "De La Soul feat. Mos Def & Truth Enola – Stakes Is High (J Dilla remix)" (1 track)
+    meets De La Soul's 1996 *Stakes Is High* (18 and 41 tracks on Deezer), and "Sound Rush ft. Armin van Buuren &
+    Sharon den Adel – In and Out of Love" (1 track) meets Armin's 5-, 7- and 36-track releases of that title.
+    Name hits filed under SOMEONE ELSE (18, e.g. "Sharon den Adel" -> Rivo, Lxminal; "Kausar Munir" -> Sachet
+    Tandon) share no full name with our credit, so the artist gate is what stands in their way, not this check.
+  - **COUNTS, NOT TYPE LABELS, on the measurement:** a size class from the counts (single under 4, EP 4-6, album
+    7+; Discography's `_sizeFromCounts` without duration) rejected 13 of the 186, **none with equal counts**; our
+    MB primary type against the service's `_ctype` would have rejected 17, **5 of them the right release** (MB EP
+    vs service single at 2-3 tracks, MB Single vs service EP at 5).
+  - **The rule:** only the matches of a NAME search on the second pass face it (both paths: the multi-query
+    `$slot`, and `@q == 1`, a credit left with one name); the whole credit's own search, first pass or re-sent
+    with other names, never does. Reject only when BOTH sizes are known and differ; either unknown = keep. Ours
+    = `API::peekTracklist($rg, $mbid)`, read when a name hit arrives (memoised once known), never fetched: the
+    detail warm fetches the tracklist BEFORE the search, the detail page beside it, the Trending gate has none
+    (so it keeps everything, as before). Theirs = `_ctc`, the count the search result already carries (Qobuz
+    `tracks_count`, Deezer `nb_tracks`, Spotify `total_tracks`; TIDAL `numberOfTracks`, never seen in a search
+    result, so usually undef = keep). **No added request.** All matches dropped = a clean miss (no keep-all
+    fallback: the point is not to cache the wrong album).
+  - **Residual, stated:** a same-titled older SINGLE of the same size still matches (Armin's 2- and 3-track "In
+    and Out of Love" for a 1-track single); counts cannot tell, a year could. Not built.
+  - **NOT a cache bump** (`lbf:stream:` stays 29): it only rejects more, so what is stale is a wrong match already
+    cached, which ages out within `STREAM_FOUND_TTL` (7 days); the 1.0.33 precedent (`DELIBERATELY NOT BUMPED`,
+    Simon: "any failed matches can be redone"). Cached items gain `_ctc` only when re-resolved.
+  - **CLEARED ON EVIDENCE, the same measurement:** splitting " / " credits (finding 1's "Atsuto Yamamoto /
+    Rumonoise") gains nothing this week: 4 slash credits, 2 found on the whole credit, the other 2 found by no
+    name either. The 3-name cap dropping a collaborator: no case shown (the 4+ name credits that missed missed on
+    every name). Both re-raise only with a real release that failed. Band names split inside a collaboration
+    (the finding's own case): this week 3 credits split into more names than they have MBIDs ("Piif Jones & Buda &
+    Grandz", "Harris & Ford & DROPiXX", "sin:port & Gizmo & Mac", 2 MBIDs each), and all 3 MATCHED on the whole
+    credit, so no fragment was ever searched; a fragment that is searched now faces the size check too.
+  - **THE REST OF THE 2026-10-22 REVIEW — each with its state after 1.0.40; 2 deferred, the rest closed** (numbered as Simon saw them):
+    2. **Names from the stats rows' `artists[]`** (`API::_parseTopReleaseGroups`, `credit_mbids`): Trending /
+       People You Follow rows carry each artist's exact name; the split could use it there. **Value reduced by
+       the measurement**: the " / " and band-fragment cases it would fix gained nothing this week, and the
+       For You / All Releases feeds carry no `artists[]` (`artist_mbids` only), so it reaches Trending only.
+       **DECIDED 2026-10-22 (Simon): build it only when a real release fails because the split cut a credit
+       wrong**, named. **If built, it changes WHERE pass 2's names come from and nothing else** (Simon: the
+       service may file the album as the joint credit or under one artist, so the same resolution still
+       applies): pass 1 searches the whole credit; pass 2 runs on a clean miss only; every result still faces
+       `_albumMatchesAlt` against the FULL credit and the title; a name hit still faces the size check. Not a
+       replacement for the whole-credit search, and not a reason to skip pass 1.
+    3. **The second pass re-sends the whole credit — CLEARED ON EVIDENCE 2026-10-22 (Simon: "verify 3"): it is
+       real in our code and costs NO request.** Driven through the real `_findPlayable`: with other names the
+       searches are `Oh Sees | Oh Sees [alts]`, and for the field case `Andy Bell & Masal | Andy Bell & Masal
+       [alts] | Andy Bell [alts] | Masal [alts]`; with none the credit is not re-sent. But **every service plugin
+       answers an identical search from its OWN response cache**, read in each plugin's GitHub source 2026-10-22:
+       - **Qobuz** (LMS-Community/plugin-Qobuz `API.pm` `search`): key `search_<lc query>_<type>_<_dontPreCache>`,
+         `$cache->set($key, $results, 300)`; LBF calls `search($cb, lc($query), 'albums')` both times.
+       - **TIDAL** (michaelherger/lms-plugin-tidal `API/Async.pm` `_get`): key `tidal_resp:<url>:<params>`, search
+         `_ttl` `DYNAMIC_TTL` 3600 s.
+       - **Deezer** (michaelherger/lms-deezer `API/Async.pm` `_get`): key `deezer_resp:<url>:<params>`, search has no
+         `_ttl`, so `DEFAULT_TTL` 86400 s.
+       - **Spotify** (michaelherger/Spotty-Plugin `API.pm` `_call`): every GET keyed `md5_hex($url)` (a search URL
+         carries no token), `expires` 3600 s; the read comes after `getToken`, so during a 429 lockout the repeat is
+         refused like the first, never sent.
+       The repeat follows pass 1 within seconds (one alias lookup between), inside the shortest TTL (Qobuz's 300
+       s), with identical arguments (same `$query`, `$spell` spelling, `limit`), and pass 2 only follows a pass 1
+       that ANSWERED (a failed or empty-raw pass 1 is inconclusive, so no pass 2), which is the answer each plugin
+       cached. What the repeat costs is our adapter re-matching the cached list against the other names: CPU,
+       no I/O. **The proposed fix (keep pass 1's raw candidates and re-match) would save nothing.** Not verified:
+       the rig's installed plugin versions (`settings/server/plugins.html` answers 403 off the LAN), so this is
+       the current source; re-raise only with a log showing the repeat reaching a service.
+    4. **Stale comment — FIXED 2026-10-22 (Simon: "yes"), in 1.0.40, prose only**: `_attachFavUrl`'s `&tc=` note
+       and `_candReleaseType`'s header said Qobuz/Deezer SEARCH results carry no track count; measured false (PFR
+       1.0.3 live, Deezer 2026-09-19, and this round: `nb_tracks` on every Deezer search row). Both now say which
+       services carry it (Qobuz, Deezer, Spotify; TIDAL not seen), that `_candTrackCount` reads them, and that the
+       0.9.143 `&tc=` test was confounded by `&rt=`; `&tc=` itself stays out (LL takes the type from `&rt=`, so a
+       count changes nothing it does). No non-comment line moved.
+    5. **Stale install state in this section's header and the 1.0.39 Current Version entry — FIXED 2026-10-22**
+       (ledger only).
+    6. **Two settle paths per service — FIXED 2026-10-22 (Simon: "yes"), in 1.0.40.** The `unless (@q)` dead branch
+       and the `@q == 1` path are gone: every pass, one search or several, settles through `$left`/`$slot`/
+       `$finish`, so the size check is applied in ONE place (`$slot[$k]`). **Parity, audited case by case before
+       the merge** and pinned in `t_aliasmatch.pl` 4e: found (cached found age), refused (tag kept, attempt given
+       back), hang + timeout (inconclusive, retried), answers-then-dies (the answer counts once), cannot be asked
+       (inconclusive). **Two points that needed a decision, both chosen for parity:** (a) the union's dedupe
+       drops an album a LATER query finds again, but leaves repeats inside ONE answer as the service sent them
+       (the old one-query path handed the adapter's list on untouched, no adapter dedupes by id, and whether a
+       service ever repeats one is service data the code cannot see); (b) a defined non-array answer now reads
+       inconclusive where the one-query path read a clean miss: no writer (the 2026-10-21 round's clearance:
+       the adapters call back only with `undef`, `[]` or a list). `$finish->(0) unless @q` keeps the unreachable
+       no-query case a clean miss through the same path. **Proved**: 4e's behaviour checks all PASS against the
+       pre-merge code (only its two source checks fail there), and the old global dedupe fails the repeated-id
+       check, 1 red.
+    7. **`t_detailflight.pl` pins its own `CREDIT_PARTS_MAX => 3` and `VA_MBID`** instead of lifting them
+       (`constant_of`, as `t_spotifybackoff.pl` does), so a change in Browse.pm leaves it passing on a stale copy.
+       **FIXED 2026-10-22 (Simon: "fix 7"), suite only, no plugin file changed, so no rebuild: the 1.0.40 zip
+       stands.** The two retyped `use constant` lines in package B are gone; a local `constant_of` reads each
+       value from `Browse.pm` and defines it at runtime (an `eval`, so it is set after the file is read, not at
+       compile time while the value is still undef: the harness trap in `## Spotify back-off —`). Two new
+       checks: the suite source retypes neither constant (a literal value after `=>`), and `VA_MBID` arrives
+       as an MBID. 14 -> **16**. Anti-tested: `CREDIT_PARTS_MAX` 5 in a mutated `Browse.pm` is the value the
+       lifted body sees; the cap retyped in the suite 1 red; `VA_MBID` retyped 1 red; the constant deleted
+       from `Browse.pm` dies (exit 255, `no constant`). All 40 suites exit 0; `singleflight_sync_check` 0.
+       Not touched: `bench_walk.pl` also retypes `VA_MBID` (a bench, not a suite; the MBID is MusicBrainz's
+       fixed Various Artists id).
+  - **ListenBrainz has no tracklist for a brand-new release group** (§A3-style, MEASURED 2026-10-22):
+    `/1/metadata/release_group/?inc=recording` answered 1 of 25 of this week's groups, and answers an old album
+    (OK Computer) fine. ListenBrainz's own pages take tracklists from MusicBrainz (§7 of the hosted-API doc), and
+    so does `getTracklist` when ListenBrainz has none, so our count for a fresh release is MusicBrainz's.
+  - **Tests:** `t_aliasmatch.pl` 118 -> **141** (section 4d: the De La Soul case through the real `_findPlayable`,
+    the peek's arguments, unknown on either side, a 2-track single kept, the right one kept beside the wrong one,
+    the whole credit unchecked, the EP/album boundary, the no-match TTL, the single-query path both ways, the
+    field case still matching, the three helpers; section 5: every caller passes the release group, every adapter
+    tags `_ctc`). **Six mutants, each red only in its own checks:** check removed 5, single path unwrapped 1 (that
+    path is gone since finding 6; its case, one name left, still runs in 4d), whole credit checked 1, a caller
+    without `$rg` 1, an adapter without `_ctc` 1, type labels for counts 5. With finding 6's section 4e: **150**.
+    All 40 suites exit 0; `singleflight_sync_check` 0. **Process slip, stated:** the four `_ctc` lines were inserted
+    with a scripted replace (count checked, 4), against this repo's Edit-tool rule for a `.pm`.
 
 ## Cache priority refactor — working tree, 2026-09-08
 
@@ -1572,6 +1693,7 @@ because line numbers rot on the next edit.
 | One MusicBrainz queue + one community-API queue; Trending album search community-API ONLY; tracklists ListenBrainz-first (edition may differ ~1 in 10, accepted) | A2 | `ONE MUSICBRAINZ QUEUE, ONE COMMUNITY-API QUEUE` |
 | Streaming album match retries joint-credit parts and community-API aliases (ONE pass, clean misses only, tracks not covered); since 2026-10-16 that pass also SEARCHES each name in OUR joint credit ("Andy Bell & Masal" -> "Andy Bell", "Masal"; at most 3, not first pass, not VA); radio name lookup community API only, no MB fallback | A2 | `STREAMING ALIAS PASS` |
 | 1.0.38 code review 2026-10-21: ALL 5 findings FIXED 2026-10-22 (tree, not in the zip): timeout keeps found matches, the split needs 2+ credit MBIDs (`_creditMbids`), union in query order (`@slot`), `CREDIT_PARTS_MAX` comment, alts test asserts content; 6 candidates CLEARED with reasons (empty part search, inconclusive first pass, `DETAIL_TIMEOUT`, parallel Spotify searches, `@q == 1` non-array answer, `@parts` before the cache hit) | top | `CODE REVIEW 2026-10-21` |
+| A NAME search's match must be the release's size (track counts, `$sizeKeep`/`_ctc`, 2026-10-22, Simon); a name hit is one of OUR artists' same-titled other release, not another act; type labels rejected right releases; " / " split, the 3-name cap and band-fragment searches CLEARED on the same measurement; LB has no tracklist for new groups. Code review 2026-10-22 findings 4, 5, 6 FIXED (1.0.40), 3 CLEARED (the repeated credit search is answered from each service plugin's own response cache: Qobuz 300 s, TIDAL 1 h, Deezer 1 d, Spotty 1 h), 7 FIXED (t_detailflight lifts its constants, suite only), 2 DEFERRED (Simon: build only on a real failed release; it would change only where pass 2 gets its names, the whole-credit-first resolution stays): `THE REST OF THE 2026-10-22 REVIEW` | top | `THE NAME-SEARCH SIZE CHECK` |
 | Connection Check failing ~3 min after a restart, and the server being slow then — NOT reproduced; the slowdown is server-wide and NOT attributable to LBF | B | `CONNECTION CHECK RIGHT AFTER A RESTART` |
 | 1.0.1 review: cached tracks arming paced timers, and the free pass keyed on the window instead of the refusal — both fixed in 1.0.2, installed. Closes those two defects only; `$pumping`, `$gapTimer` and the `'refused'` tag are open to review | C | `CLOSED IN THE 1.0.1 REVIEW —` |
 | 1.0.2 review: the follow-feed and trending warms were unpaced — `paced => $warm` (read at entry, before the detach), built and INSTALLED 1.0.3. Closes that defect only; the `$warm` reads are open to review | C | `CLOSED IN THE 1.0.2 REVIEW —` |
@@ -1775,7 +1897,9 @@ always with its reason, and those stay suppressed. The code a fix added is new a
     artist and its search for the joint string never returns it. Full record: section
     `## Joint-credit names searched on a clean miss`. **Since 2026-10-22 only when the credit carries 2+
     artist MBIDs** (`_creditMbids`; one MBID = a band such as "Mumford & Sons", never split; none = the string
-    split): code review item 2 there.
+    split): code review item 2 there. **Since 1.0.40 (2026-10-22, Simon) a NAME search's match must be the
+    release's size** (track counts against the release's tracklist; either unknown = keep): the bullet
+    `THE NAME-SEARCH SIZE CHECK` there.
 - **The hosted API is not a genre backend.** The ARTIST tier was built in 0.9.162
   and REMOVED in 0.9.173 at ~2% coverage. Only the ALBUM route survives, detail
   page only. Do not propose reinstating the artist tier.
@@ -2739,7 +2863,20 @@ part of the plugin zip, so no zip rebuild / sha bump is needed when they change.
 
 ## Current Version
 
-**1.0.39** — built 2026-10-22 (zip sha dc30ba62), NOT committed, **INSTALLED 2026-10-22 14:18:49** (log: `Build
+**1.0.40** — built 2026-10-22, REBUILT the same day at the same version (zip sha 1eeee23e; the first zip,
+9b93de94, was never installed — Simon: fold the next fixes "into the same 1.0.40 build"), NOT committed, NOT
+installed. On 1.0.39: a match found by a NAME search on the second streaming pass must be the release's size
+(track counts), plus code review 2026-10-22 findings 4 (stale count comments) and 6 (one answer path per
+service). Section `## Joint-credit names searched on a clean miss`, bullets `THE NAME-SEARCH SIZE CHECK` and
+`THE REST OF THE 2026-10-22 REVIEW`. The build: the same 57 entries in the same order as 1.0.39, 762,700 bytes;
+the unzipped archive diffs identical to the tree; `t_aliasmatch` (150), `t_detailflight`, `t_spotifybackoff`,
+`t_detailwarm` and `t_loads` (22) pass against the extracted files; all 40 suites exit 0 on the tree. `DEV_BUILD` 0, `RESET_CACHE_ON_BUILD` 0, no key bumped:
+caches preserved, so a wrong match already cached stays until it ages out (7 days) or "Refresh streaming
+matches". LIVE CHECK owed after install (log at INFO): a release whose name search finds a same-titled release
+of another size logs `play-via <svc>: dropped N name-search match(es) of another size`; Andy Bell & Masal
+still matches.
+
+**1.0.39** — built 2026-10-22 (zip sha dc30ba62), committed dev 97809de (unpushed), **INSTALLED 2026-10-22 14:18:49** (log: `Build
 changed (1.0.38 -> 1.0.39)`, caches kept, no LBF error). Live, same day: the three one-MBID "&" credits in the rig's
 window (Mentallo & the Fixer, Presley & Taylor, "Shy, Low") all MATCH on the first search, so none reaches the name
 search on either build: the band check has no live case yet. Andy Bell & Masal (9 Oct, W/C 5 Oct) is OUTSIDE the
@@ -4676,8 +4813,9 @@ matches from the raw search hash alone (Discography's `_candSize`), and on the l
 matched rows were offered a same-titled single by size, with Troye Sivan's row moving to the album.
 Discography's own comment says the same (Deezer `/search/album` carries `nb_tracks` + `record_type`
 too). The 0.9.143 `&tc=` test that concluded "absent" was confounded: LBF also sent `&rt=`, which LL
-lets win over a count. TIDAL search is still unobserved. The `_attachFavUrl` code comment repeating
-the claim is owed a correction at LBF's next build; behaviour is unaffected (no `&tc=` is sent).
+lets win over a count. TIDAL search is still unobserved. The `_attachFavUrl` and `_candReleaseType` code
+comments repeating the claim were CORRECTED in 1.0.40 (2026-10-22, review finding 4); no `&tc=` is sent, and
+1.0.40 reads the search counts for the name-search size check (`_candTrackCount`).
 
 **Spotty's own `favorites_url` is PRESERVED** — Spotify returns early from `_attachFavUrl`, the
 only service that does. Spotty's `album()` extracts the id with a greedy `/album:(.*)/`, so the

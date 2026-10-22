@@ -112,13 +112,15 @@ eval "package $BR;\nuse strict; use warnings; use utf8;\n"
    . "sub _llRelType { undef }\n"
    . grabB(qw(_norm _stripFmt _asciiNorm _punctNorm _stripArtistPrefix _artistMatch _albumMatches
               _albumMatchesAlt _artistAltNames _streamId _cacheStream _stripStreamUrls
-              _missRetryAt _creditMbids _findPlayable _aggregateAlbums _trendingAlbumRel))
+              _missRetryAt _creditMbids _findPlayable _aggregateAlbums _trendingAlbumRel
+              _candTrackCount _tracklistTotal _sizeClass))
    . "1;" or die $@;
 
 eval "package $API;\nuse strict; use warnings; use utf8;\n"
    . "our \$cache = T::Cache->new; our \$log = bless {}, 'T::Log';\n"
    . join('', map { constant_line($ASRC, $APIF, $_) } qw(MB_FOUND_TTL MB_EMPTY_TTL))
    . "our (\@HOSTED, %HOSTED);\n"
+   . "sub peekTracklist { my (\$c, \$rg, \$id) = \@_; push \@main::PEEK, join('|', \$rg // '', \$id // ''); \$main::TRACKLIST }\n"
    . "sub _hostedGet { my (\$path, \$found, \$miss) = \@_; push \@HOSTED, \$path;\n"
    . "    my \$r = \$HOSTED{\$path}; return \$miss->() unless ref \$r eq 'HASH'; \$found->(\$r) }\n"
    . grabA(qw(splitArtistCredits _hostedSeg _foldEq getArtistAliases getArtistMbidByName
@@ -284,12 +286,13 @@ our (@SEARCHES, @CATALOGUE, $INCONCLUSIVE, %Q_FAIL, $ENC);
 # and resolve(fire => N) then moves the clock N seconds on and fires the timers due;
 # 'defer' holds the answer back until resolve(release => 'order' | 'reverse') sends
 # the held answers, in query order or the other way round.
-our @DEFER;
+our @DEFER; our (@PEEK, $TRACKLIST);
 sub fixtureAnswer {
     my ($qn, $collect, $an, $aln, $albumRaw, $alts) = @_;
     my @hit = grep { $AMA->($an, $aln, $_->{artist}, $_->{title}, $albumRaw, $alts) }
               grep { !$_->{found_by} || grep { $_ eq $qn } @{ $_->{found_by} } } @main::CATALOGUE;
     $collect->([ map { +{ name => $_->{title}, _svctitle => $_->{title}, type => 'playlist',
+                          (defined $_->{tracks} ? (_ctc => $_->{tracks}) : ()),
                           (defined $_->{id} ? (_albumid => $_->{id}) : ()) } } @hit ]);
 }
 sub adapter {
@@ -317,13 +320,14 @@ sub resolve {
       @{"${BR}::ADAPTERS"} = (adapter('Qobuz')); }
     resetApi() unless $o{keep_api};
     hosted(%{ $o{hosted} || {} });
-    @SEARCHES = (); @TIMERS = (); @DEFER = (); @CATALOGUE = @{ $o{catalogue} || [] }; $INCONCLUSIVE = $o{inconclusive} ? 1 : 0;
+    @SEARCHES = (); @TIMERS = (); @DEFER = (); @PEEK = ();
+    $TRACKLIST = $o{tracks} ? { media => [ { tracks => [ map { +{ position => $_ } } 1 .. $o{tracks} ] } ] } : undef; @CATALOGUE = @{ $o{catalogue} || [] }; $INCONCLUSIVE = $o{inconclusive} ? 1 : 0;
     %Q_FAIL = %{ $o{q_fail} || {} };
     my $mbid = $o{mbid} // 'rel-1';
     my $got;
     no strict 'refs';
     &{"${BR}::_findPlayable"}('player', sub { $got = shift }, $o{artist}, $o{album}, $mbid,
-                              undef, '2026', 'Album', $o{artist_mbid}, $o{credit_mbids});
+                              undef, '2026', 'Album', $o{artist_mbid}, $o{credit_mbids}, $o{rg});
     my $answered = defined $got ? 1 : 0;   # before any timer fires
     if ($o{release}) { fixtureAnswer(@$_) for ($o{release} eq 'reverse' ? reverse @DEFER : @DEFER) }
     if ($o{fire}) {
@@ -606,6 +610,98 @@ section('4c. a band is ONE artist: the credit\'s MBID count decides the split (c
     is('...a credit not known stays not known on the rel', $j->($CM->($tRel->($by{'Unmapped'}))), '(undef)');
 }
 
+section('4d. a NAME search\'s match must be the release\'s size (2026-10-22, measured on the live feed)');
+{
+    my $qs = sub { join ' | ', map { $_->{q} } @{ $_[0]{searches} } };
+    my %dls = (artist => 'De La Soul feat. Mos Def & Truth Enola', album => 'Stakes Is High (J Dilla remix)',
+               hosted => {}, credit_mbids => [ 'dls', 'md', 'te' ], rg => 'RG-DLS', mbid => 'rel-dls');
+    my $album18 = { artist => 'De La Soul', title => 'Stakes Is High', id => 'dz-1996', tracks => 18, found_by => [ 'de la soul' ] };
+
+    my $r = resolve(%dls, tracks => 1, catalogue => [ $album18 ]);
+    is('the field case: a 1-track remix single does NOT match the 18-track 1996 album',
+       $r->{items} . ' / ' . $qs->($r), '0 / De La Soul feat. Mos Def & Truth Enola | De La Soul | Mos Def | Truth Enola');
+    ok('...our count came from the release\'s own tracklist (release group + release)',
+       grep { $_ eq 'RG-DLS|rel-dls' } @PEEK);
+    $r = resolve(%dls, tracks => undef, catalogue => [ $album18 ]);
+    is('CONTROL: the same search with the tracklist NOT known keeps it, as before', $r->{items}, 1);
+    $r = resolve(%dls, tracks => 1, catalogue => [ { %$album18, tracks => undef } ]);
+    is('...and a candidate whose service gave no count is kept', $r->{items}, 1);
+    $r = resolve(%dls, tracks => 1, catalogue => [ { %$album18, tracks => 2 } ]);
+    is('...a 2-track single (an extended mix beside the edit) is the same size, kept', $r->{items}, 1);
+    $r = resolve(%dls, tracks => 1, catalogue => [ $album18, { %$album18, id => 'dz-rmx', tracks => 1 } ]);
+    is('...beside the album, the remix single itself is kept and the album dropped',
+       $r->{items} . ' / ' . $r->{order}, '1 / dz-rmx');
+    $r = resolve(%dls, tracks => 1, catalogue => [ { %$album18, found_by => undef } ]);
+    is('the WHOLE CREDIT\'s own search is never checked: an 18-track answer to it still matches',
+       $r->{items} . ' / ' . $qs->($r), '1 / De La Soul feat. Mos Def & Truth Enola');
+    $r = resolve(%dls, tracks => 5, catalogue => [ { %$album18, tracks => 4 } ]);
+    is('sizes: 5 and 4 are both an EP', $r->{items}, 1);
+    $r = resolve(%dls, tracks => 7, catalogue => [ { %$album18, tracks => 6 } ]);
+    is('...7 (album) and 6 (EP) are not', $r->{items}, 0);
+    $r = resolve(%dls, tracks => 1, catalogue => [ { %$album18, tracks => 18 } ]);
+    is('...and a size miss is a clean miss, cached for the no-match age',
+       $r->{ttl}, do { no strict 'refs'; &{"${BR}::STREAM_NOMATCH_TTL"}() });
+
+    # One name left, no other names: the second pass is ONE query (once its own @q == 1 path).
+    my %one = (artist => 'Andy Bell & Q', album => 'Common Primitives', hosted => {},
+               credit_mbids => [ 'andy-1', 'q-1' ], rg => 'RG-CP', mbid => 'rel-cp');
+    $r = resolve(%one, tracks => 5,
+                 catalogue => [ { artist => 'Andy Bell', title => 'Common Primitives', id => 'q-a', tracks => 12, found_by => [ 'andy bell' ] } ]);
+    is('a second pass of ONE name search is checked too (the single-query path)',
+       $r->{items} . ' / ' . $qs->($r), '0 / Andy Bell & Q | Andy Bell');
+    $r = resolve(%one, tracks => 5,
+                 catalogue => [ { artist => 'Andy Bell', title => 'Common Primitives', id => 'q-a', tracks => 5, found_by => [ 'andy bell' ] } ]);
+    is('CONTROL: ...and the right size matches there', $r->{items}, 1);
+    $r = resolve(artist => 'Andy Bell & Masal', album => 'Common Primitives', hosted => {}, credit_mbids => [ 'a', 'm' ],
+                 tracks => 9, catalogue => [ { artist => 'Andy Bell', title => 'Common Primitives', id => 'q-cp', tracks => 9, found_by => [ 'masal' ] } ]);
+    is('the field case it was built for still matches (same size)', $r->{items}, 1);
+
+    no strict 'refs';
+    my ($cc, $tt, $sc) = map { \&{"${BR}::$_"} } qw(_candTrackCount _tracklistTotal _sizeClass);
+    use strict 'refs';
+    is('_candTrackCount reads Qobuz tracks_count', $cc->({ tracks_count => 11 }), 11);
+    is('...Deezer nb_tracks', $cc->({ nb_tracks => '3' }), 3);
+    is('...TIDAL numberOfTracks', $cc->({ numberOfTracks => 7 }), 7);
+    is('...Spotify total_tracks', $cc->({ total_tracks => 2 }), 2);
+    is('...nothing usable is undef', join(',', map { $cc->($_) // 'u' } ({}, { nb_tracks => 0 }, { tracks_count => 'x' }, undef)), 'u,u,u,u');
+    is('_tracklistTotal sums every medium', $tt->({ media => [ { tracks => [1, 2] }, { tracks => [3] } ] }), 3);
+    is('...no tracklist is undef', join(',', map { $tt->($_) // 'u' } (undef, {}, { media => [] }, { media => [ { tracks => [] } ] })), 'u,u,u,u');
+    is('_sizeClass: 1-3 single, 4-6 EP, 7+ album, none undef',
+       join(',', map { $sc->($_) // 'u' } (1, 3, 4, 6, 7, 40, 0, undef)), 'single,single,ep,ep,album,album,u,u');
+}
+
+section('4e. ONE answer path: a one-search pass behaves as the old one-query path did (code review 2026-10-22, finding 6)');
+{
+    my ($FOUND, $NOMATCH, $SVC_T) = do { no strict 'refs';
+        (&{"${BR}::STREAM_FOUND_TTL"}(), &{"${BR}::STREAM_NOMATCH_TTL"}(), &{"${BR}::STREAM_SVC_TIMEOUT"}()) };
+    # The alias lookup ANSWERS (no other names), so a clean first-pass miss stays clean.
+    my %solo = (artist => 'Solo Artist', album => 'Zenith', credit_mbids => [ 'solo-1' ],
+                hosted => { 'artist/Solo%20Artist/aliases' => { name => 'Solo Artist', mbid => 'solo-1', aliases => [] } });
+    my $r = resolve(%solo, catalogue => [ { artist => 'Solo Artist', title => 'Zenith', id => 'z1' },
+                                          { artist => 'Solo Artist', title => 'Zenith', id => 'z1' } ]);
+    is('a first pass hands on its answer as the service sent it (a repeated album id kept)',
+       $r->{items} . ' / ' . $r->{order}, '2 / z1, z1');
+    is('...cached for the found age', $r->{ttl}, $FOUND);
+    $r = resolve(%solo, q_fail => { 'solo artist' => 'refused' });
+    ok('a first-pass REFUSAL is inconclusive and keeps its tag (the attempt is given back)',
+       $r->{items} == 0 && ($r->{entry}{free} // 0) == 1 && scalar(@{ $r->{searches} }) == 1);
+    $r = resolve(%solo, q_fail => { 'solo artist' => 'hang' });
+    is('a first pass that hangs is still pending before its timer', $r->{answered}, 0);
+    $r = resolve(%solo, q_fail => { 'solo artist' => 'hang' }, fire => $SVC_T + 1);
+    ok('...and its timeout settles it INCONCLUSIVE, retried on the schedule',
+       $r->{items} == 0 && defined $r->{entry}{retry_at} && ($r->{entry}{tries} // 0) == 1);
+    $r = resolve(%solo, q_fail => { 'solo artist' => 'die_after' });
+    ok('a first pass that answers empty and THEN dies is a clean miss (the answer counts, once)',
+       $r->{items} == 0 && !$r->{entry}{retry_at} && ($r->{ttl} // 0) == $NOMATCH);
+    $r = resolve(%solo, q_fail => { 'solo artist' => 'undef' });
+    ok('a first pass that cannot be asked (undef) is inconclusive',
+       $r->{items} == 0 && defined $r->{entry}{retry_at});
+
+    my $fp = grabB('_findPlayable');
+    ok('_findPlayable has no separate one-query path any more', $fp !~ /\@q\s*==\s*1/);
+    is('...so the size check is applied in ONE place', scalar(() = $fp =~ /\$sizeKeep->\(/g), 1);
+}
+
 section('5. the wiring — the halves a driven resolver cannot see');
 {
     for my $svc (qw(_searchQobuz _searchBandcamp _searchTidal _searchDeezer _searchSpotify)) {
@@ -619,7 +715,13 @@ section('5. the wiring — the halves a driven resolver cannot see');
     my @calls = $BSRC =~ /(_findPlayable\(\$client, sub \{.*?\n\s*\}, [^;]*;)/sg;
     is('three _findPlayable call sites', scalar(@calls), 3);
     is('...and every one passes the artist MBID', scalar(grep { /artist_mbid/ } @calls), 3);
-    is('...and every one passes the credit\'s MBIDs', scalar(grep { /_creditMbids\(\$rel\)|\{credit_mbids\}\)/ } @calls), 3);
+    is('...and every one passes the credit\'s MBIDs', scalar(grep { /_creditMbids\(\$rel\)|\{credit_mbids\}[,)]/ } @calls), 3);
+    is('...and every one passes the release group, for the size check\'s tracklist',
+       scalar(grep { /\{credit_mbids\}\s*,\s*\$a->\{release_group_mbid\}\)|_creditMbids\(\$rel\),\s*\$rel->\{release_group_mbid\}\)/ } @calls), 3);
+    my @tags = $BSRC =~ /^\s*\$item->\{_ctype\}[^\n]*\n\s*\$item->\{_ctc\}\s*= _candTrackCount\(\$album\);/mg;
+    my @types = $BSRC =~ /^\s*\$item->\{_ctype\}\s*= _candReleaseType\(\$album\);/mg;
+    ok('every adapter that tags a type tags the track count beside it (' . scalar(@tags) . ' of ' . scalar(@types) . ')',
+       @types >= 4 && @tags == @types);
 }
 
 # ===========================================================================
