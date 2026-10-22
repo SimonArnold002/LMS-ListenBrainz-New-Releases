@@ -50,7 +50,7 @@ built. If this section is still here after that work ships, or the plan changes,
   off the handler and so remove the trap above, a cold size cut from the cached unsized cover, and the dead
   per-group code in `_coverLaunch`.
 
-## Joint-credit names searched on a clean miss — BUILT as 1.0.38, 2026-10-16; review fixes 1.0.39 (committed dev 2d03d5f + 97809de, unpushed, 1.0.39 INSTALLED 2026-10-22); name-search size check 1.0.40 (built 2026-10-22, not committed, not installed)
+## Joint-credit names searched on a clean miss — BUILT as 1.0.38, 2026-10-16; review fixes 1.0.39 (committed dev 2d03d5f + 97809de, unpushed, 1.0.39 INSTALLED 2026-10-22); name-search size check 1.0.40 (committed dev 02289ac, unpushed, INSTALLED 2026-10-22 16:43; the drop path NOT seen live, accepted by Simon)
 
 Ledger index row and §A2 `STREAMING ALIAS PASS` (AMENDED 2026-10-16) point here.
 
@@ -176,8 +176,8 @@ Ledger index row and §A2 `STREAMING ALIAS PASS` (AMENDED 2026-10-16) point here
   computed before the cache-hit return (one regex split, no I/O).
 - **CODE REVIEW 2026-10-22 + THE NAME-SEARCH SIZE CHECK (`$sizeKeep`, `_candTrackCount`, `_tracklistTotal`,
   `_sizeClass`, `_ctc`, `_findPlayable` 11th argument `$rg`). BUILT as 1.0.40 2026-10-22 (zip sha 1eeee23e,
-  with review findings 4 and 6 below), NOT committed, NOT installed** (Current Version has the build and the live
-  check owed). Review scope `origin/dev..HEAD` (2d03d5f, 97809de). Its finding 1 said a name search splits a
+  with review findings 4, 6 and 7 below), committed dev 02289ac, INSTALLED 2026-10-22 16:43** (Current Version has the
+  live run; the drop path has no live case and is ACCEPTED as fixed, Simon). Review scope `origin/dev..HEAD` (2d03d5f, 97809de). Its finding 1 said a name search splits a
   band inside a collaboration ("Zeal & Ardor & Carpenter Brut" -> Zeal | Ardor | Carpenter Brut) and another act
   "Ardor" could match. **Simon corrected it: a name search finds the album filed under ONE OF OUR artists**, so
   check the release against it: *"compare the track listing given for the release to streaming, do they match"*.
@@ -1693,7 +1693,7 @@ because line numbers rot on the next edit.
 | One MusicBrainz queue + one community-API queue; Trending album search community-API ONLY; tracklists ListenBrainz-first (edition may differ ~1 in 10, accepted) | A2 | `ONE MUSICBRAINZ QUEUE, ONE COMMUNITY-API QUEUE` |
 | Streaming album match retries joint-credit parts and community-API aliases (ONE pass, clean misses only, tracks not covered); since 2026-10-16 that pass also SEARCHES each name in OUR joint credit ("Andy Bell & Masal" -> "Andy Bell", "Masal"; at most 3, not first pass, not VA); radio name lookup community API only, no MB fallback | A2 | `STREAMING ALIAS PASS` |
 | 1.0.38 code review 2026-10-21: ALL 5 findings FIXED 2026-10-22 (tree, not in the zip): timeout keeps found matches, the split needs 2+ credit MBIDs (`_creditMbids`), union in query order (`@slot`), `CREDIT_PARTS_MAX` comment, alts test asserts content; 6 candidates CLEARED with reasons (empty part search, inconclusive first pass, `DETAIL_TIMEOUT`, parallel Spotify searches, `@q == 1` non-array answer, `@parts` before the cache hit) | top | `CODE REVIEW 2026-10-21` |
-| A NAME search's match must be the release's size (track counts, `$sizeKeep`/`_ctc`, 2026-10-22, Simon); a name hit is one of OUR artists' same-titled other release, not another act; type labels rejected right releases; " / " split, the 3-name cap and band-fragment searches CLEARED on the same measurement; LB has no tracklist for new groups. Code review 2026-10-22 findings 4, 5, 6 FIXED (1.0.40), 3 CLEARED (the repeated credit search is answered from each service plugin's own response cache: Qobuz 300 s, TIDAL 1 h, Deezer 1 d, Spotty 1 h), 7 FIXED (t_detailflight lifts its constants, suite only), 2 DEFERRED (Simon: build only on a real failed release; it would change only where pass 2 gets its names, the whole-credit-first resolution stays): `THE REST OF THE 2026-10-22 REVIEW` | top | `THE NAME-SEARCH SIZE CHECK` |
+| A NAME search's match must be the release's size (track counts, `$sizeKeep`/`_ctc`, 2026-10-22, Simon); 1.0.40 INSTALLED 2026-10-22, the drop path has no live case (all real cases are Singles, hidden on the rig) and is ACCEPTED as fixed until a report (Simon); a name hit is one of OUR artists' same-titled other release, not another act; type labels rejected right releases; " / " split, the 3-name cap and band-fragment searches CLEARED on the same measurement; LB has no tracklist for new groups. Code review 2026-10-22 findings 4, 5, 6 FIXED (1.0.40), 3 CLEARED (the repeated credit search is answered from each service plugin's own response cache: Qobuz 300 s, TIDAL 1 h, Deezer 1 d, Spotty 1 h), 7 FIXED (t_detailflight lifts its constants, suite only), 2 DEFERRED (Simon: build only on a real failed release; it would change only where pass 2 gets its names, the whole-credit-first resolution stays): `THE REST OF THE 2026-10-22 REVIEW` | top | `THE NAME-SEARCH SIZE CHECK` |
 | Connection Check failing ~3 min after a restart, and the server being slow then — NOT reproduced; the slowdown is server-wide and NOT attributable to LBF | B | `CONNECTION CHECK RIGHT AFTER A RESTART` |
 | 1.0.1 review: cached tracks arming paced timers, and the free pass keyed on the window instead of the refusal — both fixed in 1.0.2, installed. Closes those two defects only; `$pumping`, `$gapTimer` and the `'refused'` tag are open to review | C | `CLOSED IN THE 1.0.1 REVIEW —` |
 | 1.0.2 review: the follow-feed and trending warms were unpaced — `paced => $warm` (read at entry, before the detach), built and INSTALLED 1.0.3. Closes that defect only; the `$warm` reads are open to review | C | `CLOSED IN THE 1.0.2 REVIEW —` |
@@ -2864,17 +2864,26 @@ part of the plugin zip, so no zip rebuild / sha bump is needed when they change.
 ## Current Version
 
 **1.0.40** — built 2026-10-22, REBUILT the same day at the same version (zip sha 1eeee23e; the first zip,
-9b93de94, was never installed — Simon: fold the next fixes "into the same 1.0.40 build"), NOT committed, NOT
-installed. On 1.0.39: a match found by a NAME search on the second streaming pass must be the release's size
+9b93de94, was never installed — Simon: fold the next fixes "into the same 1.0.40 build"), committed dev 02289ac
+(unpushed), **INSTALLED 2026-10-22 16:43:38** (log: `Build changed (1.0.39 -> 1.0.40)`, caches kept, no LBF error). On 1.0.39: a match found by a NAME search on the second streaming pass must be the release's size
 (track counts), plus code review 2026-10-22 findings 4 (stale count comments) and 6 (one answer path per
 service). Section `## Joint-credit names searched on a clean miss`, bullets `THE NAME-SEARCH SIZE CHECK` and
 `THE REST OF THE 2026-10-22 REVIEW`. The build: the same 57 entries in the same order as 1.0.39, 762,700 bytes;
 the unzipped archive diffs identical to the tree; `t_aliasmatch` (150), `t_detailflight`, `t_spotifybackoff`,
 `t_detailwarm` and `t_loads` (22) pass against the extracted files; all 40 suites exit 0 on the tree. `DEV_BUILD` 0, `RESET_CACHE_ON_BUILD` 0, no key bumped:
 caches preserved, so a wrong match already cached stays until it ages out (7 days) or "Refresh streaming
-matches". LIVE CHECK owed after install (log at INFO): a release whose name search finds a same-titled release
-of another size logs `play-via <svc>: dropped N name-search match(es) of another size`; Andy Bell & Masal
-still matches.
+matches". LIVE RUN 2026-10-22 16:45-16:49 (Dining Room, browse only, plugin log at INFO for the run, then WARN):
+"Refresh streaming matches" on all 30 joint credits in the rig's window (W/C 12 + 19 Oct, Album + Compilation).
+Basma & Temir Alcy matched on Qobuz ONLY through the name search (filed "Temir Alcy, Basma") and was KEPT: no false
+reject. Five matched on the whole credit with no second pass (Fazil Say ..., Mentallo & the Fixer, Orecchiette &
+Tojie Cai, Presley & Taylor, Shy, Low). Anderson .Paak & Cordae and Nathaniel Rateliff & ... The Night Sweats ran
+the name pass and missed cleanly. **No `dropped N name-search match(es) of another size` line: the drop path has
+NO live case on the rig.** Every measured wrong-size case is a SINGLE (De La Soul "Stakes Is High (J Dilla remix)"
+21 Oct, Sound Rush ft. Armin van Buuren "In and Out of Love" 16 Oct, Charlotte de Witte, Etienne Daho ...), inside
+the window but hidden by the rig's All Releases types. **Simon 2026-10-22: "no singles loads too much, we will take
+it as fixed until get report of issues"** — accepted on the suite (`t_aliasmatch` 4d), NOT owed as a live check.
+Andy Bell & Masal (W/C 5 Oct) stays outside the window, unchecked. Seen, by design: Mentallo & the Fixer matched a
+2005 remaster beside the 2026 edition on the WHOLE credit, which the size check never faces.
 
 **1.0.39** — built 2026-10-22 (zip sha dc30ba62), committed dev 97809de (unpushed), **INSTALLED 2026-10-22 14:18:49** (log: `Build
 changed (1.0.38 -> 1.0.39)`, caches kept, no LBF error). Live, same day: the three one-MBID "&" credits in the rig's
