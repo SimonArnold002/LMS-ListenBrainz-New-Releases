@@ -2739,7 +2739,23 @@ part of the plugin zip, so no zip rebuild / sha bump is needed when they change.
 
 ## Current Version
 
-**1.0.38** — built 2026-10-16 (zip sha a0c683e9), NOT installed, NOT committed. One change on top of
+**1.0.39** — built 2026-10-22 (zip sha dc30ba62), NOT committed, **INSTALLED 2026-10-22 14:18:49** (log: `Build
+changed (1.0.38 -> 1.0.39)`, caches kept, no LBF error). Live, same day: the three one-MBID "&" credits in the rig's
+window (Mentallo & the Fixer, Presley & Taylor, "Shy, Low") all MATCH on the first search, so none reaches the name
+search on either build: the band check has no live case yet. Andy Bell & Masal (9 Oct, W/C 5 Oct) is OUTSIDE the
+rig's All Releases window (W/C 19 + 12 Oct), and `pref` over JSON-RPC is refused off-LAN (`Access to settings is
+restricted to the local network`), so the window cannot be widened remotely: that check waits for Simon. 1.0.38 (committed 2d03d5f) plus
+the five fixes of the code review 2026-10-21 (section `## Joint-credit names searched on a clean miss`, bullet
+`CODE REVIEW 2026-10-21`); the zip committed in 2d03d5f was the PRE-fix 1.0.38 build, and THAT is what the rig
+installed 2026-10-22 13:01:12 (`Build changed (1.0.37 -> 1.0.38)`), so 1.0.39 is the first build carrying the
+fixes. The build: the same 57 entries in the same order as 1.0.38, 761,368 bytes; the unzipped archive diffs
+identical to the tree; `t_aliasmatch` (118), `t_loads`, `t_spotifybackoff`, `t_detailflight`, `t_detailwarm` pass
+against the extracted files; all 40 suites exit 0 on the bumped tree. `DEV_BUILD` 0, `RESET_CACHE_ON_BUILD` 0, no
+key bumped: caches preserved. LIVE CHECKS owed after install: Refresh streaming matches on Andy Bell & Masal –
+Common Primitives (matches on Qobuz; log names 'Andy Bell', 'Masal'); a one-MBID "&" band's miss logs NO
+`credit's names`.
+
+**1.0.38** — built 2026-10-16 (zip sha a0c683e9), INSTALLED 2026-10-22 13:01 (pre-fix build), committed 2d03d5f. One change on top of
 1.0.37: on a clean miss, the second streaming pass also SEARCHES each name in a joint credit (section
 `## Joint-credit names searched on a clean miss`; Simon, "Andy Bell & Masal – Common Primitives"). The build:
 57 entries (the same list as 1.0.37), 760,064 bytes; the unzipped archive diffs identical to the tree;
