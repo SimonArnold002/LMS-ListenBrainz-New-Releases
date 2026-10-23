@@ -338,6 +338,7 @@ section('5. API::getRecordingMetadata lets go of its chunk chain');
     sub T::Resp::content { '{}' }
     sub T::Resp::error   { 'refused' }
 }
+constants('M', slurp($APIF), qw(RECMETA_TIMEOUT RECMETA_WATCHDOG_PAD));   # lifted, never retyped
 lift('M', slurp($APIF), 'getRecordingMetadata');
 my $resp = bless {}, 'T::Resp';
 my @ids = map { sprintf 'mbid-%03d', $_ } 1 .. 120;   # three chunks of 50
@@ -386,6 +387,60 @@ sub answerAll { my ($how) = @_; while (my $h = shift @M::inflight) { $h->{$how}-
     ok($$called == 1 && !@M::inflight, 'and it neither calls back again nor sends anything');
     undef $h;
     ok(!defined $$weak, 'and nothing holds its callback');
+}
+
+# =============================================================================
+section('6. API::getRecordingMetadata survives a chunk that never calls back');
+# =============================================================================
+my $WD = M::RECMETA_TIMEOUT() + M::RECMETA_WATCHDOG_PAD() + 0.5;   # one watchdog period, just past it
+# Fourth code review 2026-10-23, finding 1. LMS resolves the host BEFORE it arms the
+# request's own timeout, so a hung async DNS lookup answers neither callback (seen live:
+# a DNS hang outlasted CoverFetch's watchdog twice). Without a watchdog of its own the
+# chain stopped there: $onDone never ran, and the warm's playlist stage, the follower
+# builds behind it and the Weekly Tracks build waited for ever.
+{
+    @slot = (); @M::inflight = (); $M::RL = 0;
+    my ($cb, $weak, $called) = probe();
+    M->getRecordingMetadata(\@ids, $cb);   # three chunks
+    undef $cb;
+    my $lost = shift @M::inflight;          # the first chunk never answers
+    ok(!$$called && !@M::inflight, 'precondition: one chunk in flight, nothing answered');
+    advance($NOW + $WD);
+    ok(scalar @M::inflight == 1, 'the watchdog gives the lost chunk up and the NEXT chunk is sent');
+    answerAll('ok');
+    ok($$called == 1, 'the lookup still finishes and calls back once');
+    lives(sub { $lost->{ok}->($resp); $lost->{err}->($resp) },
+          'the lost chunk answering LATE (both callbacks) is a no-op, not a crash');
+    ok($$called == 1 && !@M::inflight, 'and it neither calls back again nor sends another chunk');
+    ok(!grep({ defined $_->[0] } @slot), 'no timer is left armed');
+    undef $lost;
+    ok(!defined $$weak, 'and nothing holds its callback');
+}
+{
+    @slot = (); @M::inflight = (); $M::RL = 0;
+    my ($cb, $weak, $called) = probe();
+    M->getRecordingMetadata(\@ids, $cb);
+    undef $cb;
+    my @lost;
+    for (1 .. 3) { push @lost, shift @M::inflight; advance($NOW + $WD) }
+    ok($$called == 1, 'EVERY chunk lost: it still calls back once, after the last watchdog');
+    ok(!@M::inflight, 'and sends nothing more');
+    @lost = ();
+    ok(!defined $$weak, 'and nothing holds its callback');
+}
+{
+    @slot = (); @M::inflight = (); $M::RL = 0;
+    my ($cb, $weak, $called) = probe();
+    M->getRecordingMetadata(\@ids, $cb);
+    undef $cb;
+    my $armed = grep { defined $_->[0] } @slot;
+    ok($armed == 1, 'control: a chunk in flight has exactly one watchdog armed');
+    (shift @M::inflight)->{ok}->($resp);
+    ok((grep { defined $_->[0] } @slot) == 1, 'an answer kills its watchdog; the next chunk arms its own');
+    my ($due) = map { $_->[1] } grep { defined $_->[0] } @slot;
+    ok(defined $due && $due - $NOW > 15, 'and the watchdog waits past the 15 s request timeout');
+    answerAll('ok');
+    ok($$called == 1 && !grep({ defined $_->[0] } @slot), 'a healthy lookup ends with no timer armed');
 }
 
 print "\n$pass passed, $fail failed\n";

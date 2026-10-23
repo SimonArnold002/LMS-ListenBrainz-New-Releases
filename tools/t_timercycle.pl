@@ -98,6 +98,11 @@ section('1b. every closure that calls itself through its own variable lets go of
 # somewhere (at the work's one end), and every call INSIDE the closure is guarded
 # (`if $x`, `elsif ($x)` / `if ($x)` on that line or the one before, or `$x ? ...`),
 # because a late answer still reaches it. Behaviour is pinned in t_pumpcycle.pl.
+# A closure can also hold itself WITHOUT calling itself: by passing its own variable to
+# setTimer (`$finish = sub { ... setTimer(undef, $t, $finish) ... }`, the poll in
+# _warmReleaseDetails, coverStats' $step). That is the same cycle and must be released
+# the same way; it needs no guard, because the timer holds the closure itself, not the
+# variable (fourth code review 2026-10-23: the scan used to see only `$x->(`).
 # EXEMPT: nothing. API::getRecordingMetadata's $next was, by the 1.0.35 decision
 # ("LEFT AS IT IS, deliberately"), until Simon asked for it fixed in 1.0.44. Add an
 # entry here ('File.pm:$var:sub' => 1) only for a recorded decision.
@@ -117,7 +122,8 @@ for my $file (sort keys %SRC) {
             last if $d <= 0;
         }
         my @calls = grep { $lines[$_] =~ /\$\Q$v\E\s*->\s*\(/ } ($i + 1) .. $end;
-        next unless @calls;
+        my @timed = grep { $lines[$_] =~ /setTimer\s*\([^;]*\$\Q$v\E\s*[,)]/ } ($i + 1) .. $end;
+        next unless @calls || @timed;
         my ($sub) = map { /^sub (\w+)/ ? $1 : () } reverse @lines[0 .. $i];
         $sub //= '?';
         next if $EXEMPT{"$file:\$$v:$sub"};
@@ -134,9 +140,11 @@ for my $file (sort keys %SRC) {
             if !$released || @bare;
     }
 }
-# 1.0.44 has seven: _fanFollowers, the trending gate, _resolveTracks, the playlist warm,
-# _searchBandcampOnly (Browse), _resolveArtistMbids (DSTM), getRecordingMetadata (API).
-ok($selfs >= 7, "control: the scan finds the self-calling closures ($selfs)");
+# 1.0.44 has seven that call themselves: _fanFollowers, the trending gate, _resolveTracks,
+# the playlist warm, _searchBandcampOnly (Browse), _resolveArtistMbids (DSTM),
+# getRecordingMetadata (API); and two that re-arm themselves on a timer: coverStats $step
+# and _warmReleaseDetails $finish (Browse).
+ok($selfs >= 9, "control: the scan finds the self-holding closures ($selfs)");
 ok(!@leaky, 'each lets go of itself and guards its own calls'
           . (@leaky ? ': ' . join(', ', @leaky) : ''));
 

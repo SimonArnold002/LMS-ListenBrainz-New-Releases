@@ -2163,6 +2163,13 @@ use constant METADATA_CHUNK => 50;
 # moved back to a cache TTL should not be sitting in the file waiting for someone
 # to move it. A yearless row is refetched regardless — see the note below.
 use constant RECMETA_AGE => 30 * 86400;
+# One chunk's request timeout, and the watchdog behind it. LMS resolves the host BEFORE
+# it arms the request's own timeout, so a hung async DNS lookup answers neither callback
+# and the timeout never fires. Past RECMETA_TIMEOUT + RECMETA_WATCHDOG_PAD the chunk is
+# given up like a failed one and the chain moves on (fourth code review 2026-10-23); the
+# same pad as HOSTED_WATCHDOG_PAD and MB_WATCHDOG_PAD.
+use constant RECMETA_TIMEOUT      => 15;
+use constant RECMETA_WATCHDOG_PAD => 5;
 # A metadata entry WITHOUT a year is not immutable — LB backfills
 # first_release_date, and MB release-group dates land after release — so a
 # yearless row is a SOFT hit: kept as a fallback, but refetched. That is 0.9.113's
@@ -2264,8 +2271,9 @@ sub getRecordingMetadata {
     # $next calls itself through its own variable, so it holds itself (the 0.9.95 class,
     # third code review 2026-10-22): the chain's ONE end, the empty queue, lets go of it,
     # and every call inside is guarded. Perl keeps a running closure alive until it
-    # returns, so the undef is safe there. Nothing calls $next after that end (each chunk
-    # answers once, on one callback); the guards make a stray call a no-op, not a crash.
+    # returns, so the undef is safe there. Nothing calls $next after that end: each chunk
+    # settles once ($settle below: success, error or watchdog); the guards make a stray
+    # call a no-op, not a crash.
     my $next;
     $next = sub {
         my ($attempt) = @_;
@@ -2291,9 +2299,23 @@ sub getRecordingMetadata {
         # release_group_mbid). Space is %20-encoded in the query string.
         my $url = BASE_URL . '/1/metadata/recording/?inc=artist%20release&recording_mbids=' . $safe;
 
+        # THIS CHUNK ANSWERS ONCE: by its success callback, its error callback, or the
+        # watchdog, whichever comes first. A late answer after the watchdog is ignored
+        # whole: it must not advance the chain a second time, and it must not write into
+        # %meta, which the caller may already hold.
+        my ($settled, $watchdog) = (0);
+        my $settle = sub {
+            return 0 if $settled++;
+            Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+            # killSpecific frees only LMS's own copy of the watcher; ours (captured here
+            # and by the watchdog sub) would close a cycle (the 1.0.41 class).
+            undef $watchdog;
+            return 1;
+        };
         my $http = Slim::Networking::SimpleAsyncHTTP->new(
             sub {
                 my $resp = shift;
+                return unless $settle->();
                 my $data = eval { from_json($resp->content) };
                 if ($@) {
                     $log->error("Recording metadata JSON parse error: $@");
@@ -2318,6 +2340,7 @@ sub getRecordingMetadata {
                 # SimpleAsyncHTTP fills only on a success (onBody). 1.0.35 read the reset off
                 # $self and so always waited the floor (Discography §A3 logs the same mistake).
                 my ($resp, undef, $res) = @_;
+                return unless $settle->();
                 # wait_until only: a 429 is a chunk not yet tried. It is sent again after
                 # the stated reset when that wait ends inside the window. LB_RETRY_MAX()
                 # with parens: the constant is declared further down this file.
@@ -2335,9 +2358,20 @@ sub getRecordingMetadata {
                 $log->warn("Recording metadata chunk failed: " . ($resp->error // '?'));
                 $next->() if $next;
             },
-            { timeout => 15 }
+            { timeout => RECMETA_TIMEOUT }
         );
 
+        # Armed BEFORE the send, so an answer that arrives synchronously still finds it to
+        # kill. $class as the timer's owner tells it apart from the wait_until wakeups
+        # (owner undef) in LMS's timer list and in the suites.
+        $watchdog = Slim::Utils::Timers::setTimer($class,
+            Time::HiRes::time() + RECMETA_TIMEOUT + RECMETA_WATCHDOG_PAD, sub {
+                undef $watchdog;   # fired: drop our copy of the watcher (see $settle)
+                return unless $settle->();
+                $log->warn("Recording metadata chunk: no callback after "
+                    . (RECMETA_TIMEOUT + RECMETA_WATCHDOG_PAD) . "s, moving on");
+                $next->() if $next;
+            });
         $http->get($url, 'Accept' => 'application/json', 'User-Agent' => USER_AGENT);
     };
     $next->();

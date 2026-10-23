@@ -35,7 +35,7 @@
 #   * the MBID count ignored (`&& $credited != 1` dropped)  -> section 4c
 #   * credit_mbids not parsed / aggregated / put on the rel -> section 4c
 #   * a trending rel falling back to its ONE artist_mbid    -> section 4c
-#     (`return $onTimeout->() if $onTimeout;` removed, or `$finish->(0)` on timeout)
+#     (the timer settling through `$settle->(undef)` or `$finish->(0)` instead of `$finish->(1)`)
 #
 # Exit 0 = all good. Exit 1 = at least one regressed.
 use strict;

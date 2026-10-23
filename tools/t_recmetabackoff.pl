@@ -371,6 +371,11 @@ sub fire_next {
     $t->{cb}->($t->{obj}, @{ $t->{args} });
     return $moved;
 }
+# Since the fourth code review (2026-10-23) every chunk in flight carries a WATCHDOG,
+# owned by the API class; the wait_until wakeups are owned by nobody (undef). The window
+# assertions below are about WAKEUPS, so they count those only; §14 counts the watchdogs.
+sub wakeups   { grep { !defined $_->{obj} } @TIMERS }
+sub watchdogs { grep {  defined $_->{obj} } @TIMERS }
 sub next_due { return undef unless @TIMERS; my ($t) = sort { $a->{when} <=> $b->{when} } @TIMERS; $t->{when} - $NOW }
 sub near { my ($got, $want) = @_; defined $got && defined $want && abs($got - $want) < 0.01 }
 
@@ -392,7 +397,7 @@ run_section '1. CONTROL — no window, a healthy pass: chunked, one at a time', 
     is($done, 1, 'onDone fires exactly once');
     is(scalar(keys %{ $meta || {} }), 120, 'every mbid is in the answer');
     is(scalar(@REC_PUTS), 120, 'every answer is written to the store');
-    is(scalar(@TIMERS), 0, 'no timer was armed');
+    is(scalar(@TIMERS), 0, 'no timer is left armed: every watchdog was killed by its answer');
 };
 
 # ---------------------------------------------------------------------------
@@ -404,7 +409,8 @@ run_section '2. NO WINDOW = THE OTHER CALLERS: exactly the behaviour they always
     my $done = 0;
     $api->getRecordingMetadata(mbids(10), sub { $done++ });
     is(sent(), 1, 'with no window the chunk goes straight out INTO the deadline, as always');
-    is(scalar(@TIMERS), 0, 'and nothing waits');
+    is(scalar(wakeups()), 0, 'and nothing waits');
+    is(scalar(watchdogs()), 1, 'control: the chunk in flight has its watchdog, which wakeups() leaves out');
     answer_ok($REQUESTS[0]);
     is($done, 1, 'onDone fires once');
 
@@ -415,7 +421,7 @@ run_section '2. NO WINDOW = THE OTHER CALLERS: exactly the behaviour they always
     $api->getRecordingMetadata(mbids(120), sub { $done++; $meta = shift });
     my $refused = $REQUESTS[0]{url};
     answer_429($REQUESTS[0], 7);
-    is(scalar(@TIMERS), 0, 'a 429 arms no wakeup');
+    is(scalar(wakeups()), 0, 'a 429 arms no wakeup');
     is(sent(), 2, 'the next chunk goes straight out');
     ok(scalar(($REQUESTS[1] || {})->{url} ne $refused), 'and it is the NEXT chunk, not the refused one again');
     ok(scalar(grep { /Recording metadata chunk failed: 429/ } @Slim::Utils::Log::Obj::WARN),
@@ -438,7 +444,7 @@ run_section '3. WINDOW: a refused chunk is waited out and sent again, not skippe
     answer_429($REQUESTS[1], 7);
 
     is(sent(), 2, 'the NEXT chunk is not sent into the wall the last one hit');
-    is(scalar(@TIMERS), 1, 'one wakeup is armed');
+    is(scalar(wakeups()), 1, 'one wakeup is armed');
     ok(near(next_due(), 7), 'it honours X-RateLimit-Reset-In (7 s)');
     my $moved = fire_next();
     ok(near($moved, 7), 'the retry waits the stated reset');
@@ -458,7 +464,7 @@ run_section '4. WINDOW: another caller\'s deadline holds the lookup back', sub {
     my $done = 0;
     $api->getRecordingMetadata(mbids(10), sub { $done++ }, wait_until => $NOW + 30);
     is(sent(), 0, 'NO request goes out while the deadline stands');
-    is(scalar(@TIMERS), 1, 'a wakeup is armed instead');
+    is(scalar(wakeups()), 1, 'a wakeup is armed instead');
     my $moved = fire_next();
     ok(near($moved, 5), 'it fires when the deadline lapses');
     is(sent(), 1, 'and only then does the chunk go out');
@@ -471,7 +477,7 @@ run_section '5. WINDOW: the lookup NEVER writes the shared deadline', sub {
     reset_world();
     $api->getRecordingMetadata(mbids(10), sub {}, wait_until => $NOW + 30);
     answer_429($REQUESTS[0], 6);
-    is(scalar(@TIMERS), 1, 'precondition: the lookup is backing off');
+    is(scalar(wakeups()), 1, 'precondition: the lookup is backing off');
     is($lbWait->(), 0, 'but the shared deadline is untouched');
 
     # The callers that honour the deadline must not notice: drive the genre path.
@@ -488,7 +494,7 @@ run_section '6. THE WINDOW BOUNDS EVERY WAIT; past it, behaviour is as without o
     $api->getRecordingMetadata(mbids(60), sub { $done++; $meta = shift }, wait_until => $NOW + 5);
     my $refused = $REQUESTS[0]{url};
     answer_429($REQUESTS[0], 7);
-    is(scalar(@TIMERS), 0, 'a 7 s wait against 5 s of window is not taken');
+    is(scalar(wakeups()), 0, 'a 7 s wait against 5 s of window is not taken');
     is(sent(), 2, 'the next chunk goes straight out, as without a window');
     is(sends_of($refused), 1, 'and the refused chunk is not sent again');
     ok(scalar(grep { /Recording metadata chunk failed: 429/ } @Slim::Utils::Log::Obj::WARN),
@@ -502,11 +508,11 @@ run_section '6. THE WINDOW BOUNDS EVERY WAIT; past it, behaviour is as without o
     my $until = $NOW + 10;
     $api->getRecordingMetadata(mbids(10), sub { $done++ }, wait_until => $until);
     answer_429($REQUESTS[0], 4);
-    is(scalar(@TIMERS), 1, 'a 4 s wait inside a 10 s window is taken');
+    is(scalar(wakeups()), 1, 'a 4 s wait inside a 10 s window is taken');
     fire_next();
     is(sent(), 2, 'the chunk is sent again');
     answer_429($REQUESTS[1], 7);            # attempt 2 states 7 s: 4 + 7 > 10
-    is(scalar(@TIMERS), 0, 'the 7 s second wait would end past the window: not taken');
+    is(scalar(wakeups()), 0, 'the 7 s second wait would end past the window: not taken');
     is($done, 1, 'onDone fires once');
     ok($NOW <= $until, 'the clock never passed the window');
 
@@ -520,7 +526,7 @@ run_section '6. THE WINDOW BOUNDS EVERY WAIT; past it, behaviour is as without o
     answer_429($REQUESTS[0], 4);
     fire_next();
     answer_429($REQUESTS[1], 4);
-    is(scalar(@TIMERS), 1, 'a second 429 stating 4 s at +4 s: 4 + 4 fits a 10 s window, so it is taken');
+    is(scalar(wakeups()), 1, 'a second 429 stating 4 s at +4 s: 4 + 4 fits a 10 s window, so it is taken');
     ok(near(next_due(), 4), 'and it waits the stated 4 s, not 8 s');
     fire_next();
     is(sent(), 3, 'the chunk is sent a third time');
@@ -535,7 +541,7 @@ run_section '6. THE WINDOW BOUNDS EVERY WAIT; past it, behaviour is as without o
     $done = 0;
     $api->getRecordingMetadata(mbids(10), sub { $done++ }, wait_until => $NOW + 10);
     is(sent(), 1, 'a 20 s deadline against a 10 s window: the chunk goes out at once');
-    is(scalar(@TIMERS), 0, 'and nothing waits');
+    is(scalar(wakeups()), 0, 'and nothing waits');
     answer_ok($REQUESTS[0]);
     is($done, 1, 'onDone fires once');
 
@@ -546,7 +552,7 @@ run_section '6. THE WINDOW BOUNDS EVERY WAIT; past it, behaviour is as without o
     $api->getRecordingMetadata(mbids(60), sub { $done++ }, wait_until => $NOW - 1);
     is(sent(), 1, 'a spent window: the chunk goes out into the deadline, as without one');
     answer_429($REQUESTS[0], 5);
-    is(scalar(@TIMERS), 0, 'and a 429 arms nothing');
+    is(scalar(wakeups()), 0, 'and a 429 arms nothing');
     is(sent(), 2, 'the next chunk goes straight out');
     answer_ok($REQUESTS[1]);
     is($done, 1, 'onDone fires once');
@@ -569,7 +575,7 @@ run_section '7. WINDOW: the retry is bounded, carries its attempt, and the next 
             my ($r) = open_reqs() or last;
             last unless $r->{url} eq $first;
             answer_429($r, $reset);
-            last unless @TIMERS;
+            last unless wakeups();
             push @waits, fire_next();
         }
         is(sends_of($first), $RETRY_MAX, "$tag: a chunk refused every time is sent LB_RETRY_MAX ($RETRY_MAX) times, then given up");
@@ -589,7 +595,7 @@ run_section '8. WINDOW CONTROL: an ordinary failure is not a rate limit', sub {
     my $done = 0;
     $api->getRecordingMetadata(mbids(60), sub { $done++ }, wait_until => $NOW + 30);
     answer_fail($REQUESTS[0], 'Timed out');
-    is(scalar(@TIMERS), 0, 'no wakeup is armed for a timeout');
+    is(scalar(wakeups()), 0, 'no wakeup is armed for a timeout');
     is(sent(), 2, 'the next chunk goes straight out');
     ok(scalar(($REQUESTS[1] || {})->{url} ne $REQUESTS[0]{url}), 'the timed-out chunk is not re-sent');
     answer_ok($REQUESTS[1]);
@@ -910,6 +916,44 @@ run_section '13. THE SHARED CALLERS KEEP THE FLOOR: 2 s then 4 s, whatever Reset
     answer_429($REQUESTS[0], 7);
     ok(near(next_due(), 7), 'control: the Weekly Tracks lookup, on the same 429, waits the stated 7 s');
     is($lbWait->(), 0, 'control: and still writes no shared deadline');
+};
+
+# ---------------------------------------------------------------------------
+run_section '14. A CHUNK THAT NEVER CALLS BACK is given up by its watchdog (fourth code review 2026-10-23)', sub {
+    # LMS resolves the host before it arms the request timeout, so a hung DNS lookup
+    # answers neither callback. The watchdog gives the chunk up like a failed one.
+    my $wd = Plugins::ListenBrainzFreshReleases::API::RECMETA_TIMEOUT()
+           + Plugins::ListenBrainzFreshReleases::API::RECMETA_WATCHDOG_PAD();
+    reset_world();
+    my ($done, $meta) = (0, undef);
+    $api->getRecordingMetadata(mbids(120), sub { $done++; $meta = shift });
+    is(scalar(watchdogs()), 1, 'one watchdog per chunk in flight');
+    ok(near(next_due(), $wd), "it is due at the request timeout plus the pad ($wd s)");
+    my $lost = $REQUESTS[0];
+    ok(near(fire_next(), $wd), 'nothing answers: the watchdog fires');
+    is(sent(), 2, 'the lost chunk is given up and the next chunk goes out');
+    ok(scalar(grep { /no callback/ } @Slim::Utils::Log::Obj::WARN), 'and it is logged');
+    answer_fail($lost, 'late socket error');   # MID-CHAIN, while chunk 2 is in flight
+    is(sent(), 2, 'the lost chunk FAILING late, mid-chain, does not advance the chain a second time');
+    answer_ok($REQUESTS[1]); answer_ok($REQUESTS[2]);
+    is($done, 1, 'onDone fires exactly once');
+    is(scalar(keys %{ $meta || {} }), 70, 'with what the answered chunks found');
+    my $puts = scalar @REC_PUTS;
+    answer_ok($lost);
+    is($done, 1, 'the lost chunk answering LATE does not call back again');
+    is(sent(), 3, 'nor send anything');
+    is(scalar(keys %{ $meta || {} }), 70, 'nor write into the result the caller already holds');
+    is(scalar(@REC_PUTS), $puts, 'nor into the store');
+    is(scalar(@TIMERS), 0, 'no timer is left armed');
+
+    # Inside a window the watchdog is a failure, not a 429: no retry.
+    reset_world();
+    $done = 0;
+    $api->getRecordingMetadata(mbids(10), sub { $done++ }, wait_until => $NOW + 1000);
+    my $first = $REQUESTS[0]{url};
+    fire_next();
+    is($done, 1, 'WINDOW: a lost chunk is given up, and onDone fires once');
+    is(sends_of($first), 1, 'WINDOW: and it is not sent again (only a 429 is retried)');
 };
 
 printf "\n%s\nTALLY: %d passed, %d failed.\n", '=' x 74, $pass, $fail;

@@ -920,6 +920,20 @@ section("6. a service's timeout timer is freed once it settles or fires (code re
     ok(ref $res eq 'HASH', 'precondition: the album search was settled by its timeout');
     is($alive->(), 0, 'a TIMED-OUT album search: nothing holds its timer');
 
+    # A service that answers SYNCHRONOUSLY, inside the launch (a service plugin's own
+    # response cache). The per-service timer must already be armed by then, so the answer
+    # kills it; armed after the launch, it would outlive a search that had already
+    # settled (fourth code review 2026-10-23, which moved the arm below $finish).
+    {
+        no warnings 'redefine';
+        local *B::_orderedAdapters = sub { ( { name => 'Spotify', run => sub { $_[5]->(undef) } } ) };
+        $start->();
+        $res = undef;
+        B::_findPlayable('player', sub { $res = shift }, 'Artist', 'Album', 'id');
+        ok(ref $res eq 'HASH', 'precondition: the synchronously answered album search called back');
+        is($alive->(), 0, 'a SYNCHRONOUSLY answered album search: no timer is left armed');
+    }
+
     # The track path, the same two ways.
     $start->();
     my @args;

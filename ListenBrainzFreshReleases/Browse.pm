@@ -8513,19 +8513,6 @@ sub _findPlayable {
                 $resolve->();
             };
 
-            # Per-service timeout → inconclusive (not a confirmed miss) so a slow/hung
-            # service retries soon rather than caching a false no-match for the day.
-            # Every pass sets $onTimeout below, so the matches its answered queries already
-            # found are kept rather than dropped (code review 2026-10-21).
-            my $onTimeout;
-            $svcTimer = Slim::Utils::Timers::setTimer(undef, time() + STREAM_SVC_TIMEOUT, sub {
-                undef $svcTimer;   # fired: drop our copy of the watcher (see $settle)
-                return if $settled;
-                $log->warn("play-via $svc timed out") unless $resolved;
-                return $onTimeout->() if $onTimeout;
-                $settle->(undef);
-            });
-
             my @q = map { $spell->($_, $a->{query_enc}) } @queries;
             # ONE PATH for one query and for several (code review 2026-10-22, finding 6:
             # a separate one-query path had drifted from this one, and the name-search
@@ -8555,7 +8542,20 @@ sub _findPlayable {
                 elsif ($failed || $timedOut) { $settle->(undef, $tag) }
                 else                         { $settle->([]) }
             };
-            $onTimeout = sub { $finish->(1) };
+            # Per-service timeout → inconclusive (not a confirmed miss) so a slow/hung
+            # service retries soon rather than caching a false no-match for the day. It
+            # settles through $finish, so the matches its answered queries already found
+            # are kept rather than dropped (code review 2026-10-21). Armed here, after
+            # $finish exists and BEFORE any search is launched below, so a synchronous
+            # answer still finds it to kill. (Until the fourth code review, 2026-10-23, it
+            # was armed above through an $onTimeout set here, behind a `$settle->(undef)`
+            # fallback that every pass made unreachable since 1.0.40.)
+            $svcTimer = Slim::Utils::Timers::setTimer(undef, time() + STREAM_SVC_TIMEOUT, sub {
+                undef $svcTimer;   # fired: drop our copy of the watcher (see $settle)
+                return if $settled;
+                $log->warn("play-via $svc timed out") unless $resolved;
+                $finish->(1);
+            });
             my $one = sub {
                 my ($k, $res, $t) = @_;
                 if (ref $res eq 'ARRAY') { $slot[$k] = $k >= $firstName ? $sizeKeep->($res, $svc) : $res }
