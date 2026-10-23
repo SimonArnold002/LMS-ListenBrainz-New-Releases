@@ -3046,7 +3046,11 @@ part of the plugin zip, so no zip rebuild / sha bump is needed when they change.
 **1.0.45** — BUILT 2026-10-23 (zip sha e6e0591d, the same 57 entries in the same order, 765,263 bytes; unzipped
 archive diffs identical to the tree; `t_loads` (22), `t_pumpcycle` (57), `t_recmetabackoff` (211), `t_timercycle`
 (10), `t_spotifybackoff` (125), `t_aliasmatch` (150) pass against the extracted files), committed to dev 2026-10-23, **INSTALLED 2026-10-23**
-(restart 10:10:24, `Build changed (1.0.44 -> 1.0.45)`, all caches kept, no LBF warning or error). On 1.0.44: the four fixes of the fourth code review 2026-10-23, bullet `FOURTH CODE REVIEW 2026-10-23`: a watchdog
+(restart 10:10:24, `Build changed (1.0.44 -> 1.0.45)`, all caches kept, no LBF warning or error). The build-changed
+catch-up warm ran at 10:13:24 (boot + `WARM_DELAY`) and saved all 13 stages by 10:13:45 (playlists 4 in 0.36 s,
+`genres_lastfm_all` 4 requested / 0 failed, follow feed skipped: no token); no LBF log line, so no chunk lost its
+callback and the watchdog path stays suite-only. The server restarted again at 10:14:31 (the saved table survived).
+On 1.0.44: the four fixes of the fourth code review 2026-10-23, bullet `FOURTH CODE REVIEW 2026-10-23`: a watchdog
 per `getRecordingMetadata` chunk (a lost callback no longer stalls the warm or Weekly Tracks), `_findPlayable`'s
 per-service timer calling `$finish->(1)` directly (dead fallback gone, armed before any search launches), the
 `t_timercycle` §1b scan widened to timer self-holds, and the ledger's 1.0.42-1.0.44 states corrected. No cache or
