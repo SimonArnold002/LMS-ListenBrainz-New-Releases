@@ -314,6 +314,7 @@ install_constants('B', SPOTIFY_FREE_PASSES => $PASSES,
     eval 'package Plugins::ListenBrainzFreshReleases::API; ' . grab($api, 'splitArtistCredits'); die $@ if $@;
 }
 eval 'package B; no strict "vars"; ' . grab($src, '_missRetryAt')
+                                     . grab($src, '_spellQuery')
                                      . grab($src, '_findPlayable'); die $@ if $@;
 my $RUNGS = scalar @{ B::MISS_RETRY_SCHEDULE() };
 
@@ -413,6 +414,7 @@ section("3b. the TRACK path keys its free pass on the refusal too");
 }
 install_constants('K', SPOTIFY_FREE_PASSES => $PASSES);
 eval 'package K; no strict "vars"; ' . grab($src, '_missRetryAt')
+                                     . grab($src, '_spellQuery')
                                      . grab($src, '_findPlayableTrack'); die $@ if $@;
 
 sub one_track_miss {
@@ -1017,6 +1019,9 @@ section("6. a service's timeout timer is freed once it settles or fires (code re
         @G::inflight = ();
         $fire->();
         ok($$called == 1, 'precondition: the watchdog finished the gate');
+        # Spotify refusing by the time the late answers land: the paced branch armed a
+        # fresh gap wakeup for a gate that had already ended (code review 2026-10-23).
+        $G::BACKING_OFF = 1;
         # SCALAR on purpose: a failing eval {} in LIST context is an EMPTY LIST, which
         # shifts the label into the condition slot and passes (seen on this very line).
         my $lived = eval { $_->() for @late; 1 } ? 1 : 0;
@@ -1025,6 +1030,9 @@ section("6. a service's timeout timer is freed once it settles or fires (code re
            . ($lived ? '' : " — died: $err"));
         ok(!@G::inflight, 'and it launches nothing more');
         @late = ();
+        # Counted once the late callbacks are gone: until then they hold the fired
+        # watchdog through $watchdog, which is not a leak (dropping them frees it).
+        is($alive->(), 0, 'and it leaves no gap wakeup armed for the finished gate');
         ok(!defined $$weak, 'a WATCHDOG-cut gate: nothing holds its callback');
     }
 }

@@ -113,7 +113,10 @@ for my $file (sort keys %SRC) {
     my @lines = map { (my $c = $_) =~ s/#.*//; $c } <$fh>;
     close $fh;
     for my $i (0 .. $#lines) {
-        my ($v) = $lines[$i] =~ /^\s*\$(\w+)\s*=\s*sub\s*\{/ or next;
+        # At the start of a line OR after a `;` on it: `my $try; $try = sub {` is one line
+        # (API::autodetectMirror, missed until the fifth code review 2026-10-23). A
+        # `my $x = sub {` is not matched and need not be: its body cannot see that $x.
+        my ($v) = $lines[$i] =~ /(?:^|;)\s*\$(\w+)\s*=\s*sub\s*\{/ or next;
         my ($d, $end) = (0, $i);
         for my $j ($i .. $#lines) {
             $d += () = $lines[$j] =~ /\{/g;
@@ -122,14 +125,26 @@ for my $file (sort keys %SRC) {
             last if $d <= 0;
         }
         my @calls = grep { $lines[$_] =~ /\$\Q$v\E\s*->\s*\(/ } ($i + 1) .. $end;
-        my @timed = grep { $lines[$_] =~ /setTimer\s*\([^;]*\$\Q$v\E\s*[,)]/ } ($i + 1) .. $end;
+        # A setTimer call is read to its `;`, ACROSS lines: this codebase usually splits
+        # one over two or three (fifth code review: a one-line match missed that form).
+        my @timed = grep {
+            my $k = $_;
+            $lines[$k] =~ /setTimer\s*\(/
+                && join('', @lines[$k .. ($k + 5 > $end ? $end : $k + 5)])
+                       =~ /setTimer\s*\([^;]*\$\Q$v\E\s*[,)]/;
+        } ($i + 1) .. $end;
         next unless @calls || @timed;
         my ($sub) = map { /^sub (\w+)/ ? $1 : () } reverse @lines[0 .. $i];
         $sub //= '?';
         next if $EXEMPT{"$file:\$$v:$sub"};
         $selfs++;
+        # A guard on the call's own line, or a block opened on that variable alone on the
+        # line above (`elsif ($pump) {`). Any guard ANYWHERE on the line above used to pass,
+        # so an unrelated `... if $next;` statement there covered a bare call below it
+        # (code review 2026-10-23).
         my $guard = qr/\bif\s+\$\Q$v\E\b|\b(?:els)?if\s*\(\s*\$\Q$v\E\s*\)|\$\Q$v\E\s*\?/;
-        my @bare = grep { $lines[$_] !~ $guard && $lines[$_ - 1] !~ $guard } @calls;
+        my $opens = qr/\b(?:els)?if\s*\(\s*\$\Q$v\E\s*\)\s*\{\s*$/;
+        my @bare = grep { $lines[$_] !~ $guard && $lines[$_ - 1] !~ $opens } @calls;
         # The enclosing sub's extent: from its `sub` line to the next top-level `sub`.
         my ($s0) = grep { $lines[$_] =~ /^sub \Q$sub\E\b/ } reverse 0 .. $i;
         my ($s1) = grep { $lines[$_] =~ /^sub \w/ } ($i + 1) .. $#lines;
@@ -143,9 +158,13 @@ for my $file (sort keys %SRC) {
 # 1.0.44 has seven that call themselves: _fanFollowers, the trending gate, _resolveTracks,
 # the playlist warm, _searchBandcampOnly (Browse), _resolveArtistMbids (DSTM),
 # getRecordingMetadata (API); and two that re-arm themselves on a timer: coverStats $step
-# and _warmReleaseDetails $finish (Browse).
-ok($selfs >= 9, "control: the scan finds the self-holding closures ($selfs)");
-ok(!@leaky, 'each lets go of itself and guards its own calls'
+# and _warmReleaseDetails $finish (Browse). 1.0.46 adds autodetectMirror's $try (API),
+# declared on the same line as its `my`.
+ok($selfs >= 10, "control: the scan finds the self-holding closures ($selfs)");
+# What this SOURCE rule can see: an `undef $x;` somewhere in the enclosing sub, and a
+# guard on each call. Not WHERE the undef runs (a release moved into a branch that never
+# runs still passes here): that is pinned by t_pumpcycle.pl, which drives each site.
+ok(!@leaky, 'each has an undef of itself in its sub and a guard on every call'
           . (@leaky ? ': ' . join(', ', @leaky) : ''));
 
 # =============================================================================

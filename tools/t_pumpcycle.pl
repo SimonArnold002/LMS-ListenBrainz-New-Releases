@@ -21,6 +21,8 @@
 #   3. DSTM::_resolveArtistMbids — answered, synchronously and asynchronously
 #   4. _searchBandcampOnly — no match; budget timer then a late answer
 #   5. API::getRecordingMetadata — answered, failed, 429-retried; a stray second answer
+#   6. API::getRecordingMetadata — a chunk that never calls back (the watchdog)
+#   7. API::autodetectMirror — no mirror, a mirror found; stray answers after the end
 #   (the trending-albums gate lives in t_spotifybackoff.pl section 6, which has its harness)
 #
 # ANTI-TESTED with LBF_BROWSE= / LBF_DSTM= / LBF_API= copies: the HEAD code (no release) holds every
@@ -200,10 +202,28 @@ sub resolve {
     @R::inflight = ();
     advance($NOW + 46);
     ok($$called == 1, 'precondition: the paced resolve was finished by its watchdog');
-    lives(sub { $_->(undef, 0, 0) for @late }, 'a late answer on a PACED pass (arms the gap) is a no-op');
+    ok(!grep({ defined $_->[0] } @slot), 'precondition: nothing is armed once the watchdog finished it');
+    lives(sub { $_->(undef, 0, 0) for @late }, 'a late answer on a PACED pass is a no-op');
+    # Code review 2026-10-23: the paced branch armed a fresh PACED_TRACK_GAP wakeup for a
+    # pass that had already ended (the gate's $finish killed its own; this one did not).
+    ok(!grep({ defined $_->[0] } @slot), 'and it arms no gap wakeup for the finished pass');
     @late = ();
-    lives(sub { advance($NOW + 5) }, 'the gap wakeup it armed fires harmlessly');
+    lives(sub { advance($NOW + 5) }, 'nothing left to fire');
     ok(!defined $$weak, 'a paced, watchdog-cut resolve: nothing holds its callback');
+}
+{
+    # A gap wakeup PENDING when the watchdog ends the pass: $finish stops it then, not
+    # PACED_TRACK_GAP later.
+    my $t0 = $NOW;
+    my ($weak, $called) = resolve(total => 10, paced => 1);
+    advance($t0 + 44);
+    my $first = shift @R::inflight;
+    $first->(undef, 0, 0);   # a live completion while backing off: arms the gap
+    ok((grep { defined $_->[0] } @slot) == 2, 'precondition: the watchdog and a gap wakeup are armed');
+    advance($t0 + 45.5);
+    ok($$called == 1, 'precondition: the watchdog finished the resolve before the gap was due');
+    ok(!grep({ defined $_->[0] } @slot), 'the finish stops the pending gap wakeup');
+    @R::inflight = ();
 }
 
 # =============================================================================
@@ -285,6 +305,7 @@ section('4. _searchBandcampOnly lets go of its search chain');
     sub _streamingAdapters { ( { name => 'Bandcamp', run => sub { push @inflight, $_[5] } } ) }
 }
 constants('C', $bsrc, qw(STREAM_NOMATCH_TTL STREAM_SVC_TIMEOUT));
+lift('C', $bsrc, '_spellQuery');
 lift('C', $bsrc, '_searchBandcampOnly');
 {
     @slot = (); @C::inflight = ();
@@ -441,6 +462,69 @@ my $WD = M::RECMETA_TIMEOUT() + M::RECMETA_WATCHDOG_PAD() + 0.5;   # one watchdo
     ok(defined $due && $due - $NOW > 15, 'and the watchdog waits past the 15 s request timeout');
     answerAll('ok');
     ok($$called == 1 && !grep({ defined $_->[0] } @slot), 'a healthy lookup ends with no timer armed');
+}
+
+# =============================================================================
+section('7. API::autodetectMirror lets go of its probe chain');
+# =============================================================================
+# Fifth code review 2026-10-23. `my $try; $try = sub { ... $try->() ... }` on ONE line,
+# so t_timercycle §1b's start-of-line scan never saw it. It runs at every startup with
+# no mb_base_url set (once per MB_AUTO_TTL), and each run kept $try, its probe state
+# and the caller's callback.
+{
+    package A;
+    our ($prefs, $cache, @MB_AUTO_CANDIDATES, $NAME, %SET);
+    our $log = bless {}, 'T::Log';
+    @MB_AUTO_CANDIDATES = ('http://localhost:5000/ws/2/', 'http://127.0.0.1:5000/ws/2/');
+    sub USER_AGENT { 'test' }
+    sub from_json { +{ name => $NAME } }
+    $prefs = bless {}, 'A::Prefs'; sub A::Prefs::get { '' }
+    $cache = bless {}, 'A::Cache';
+    sub A::Cache::get { undef }
+    sub A::Cache::set { $A::SET{$_[1]} = $_[2]; 1 }
+}
+{
+    my $asrc = slurp($APIF);
+    # Lifted, never retyped; installed by hand because constants() does not quote strings.
+    for my $n (qw(MB_AUTO_KEY MB_AUTO_TTL MB_PROBE_MBID MB_PROBE_NAME)) {
+        my $v = constant_of($asrc, $n);
+        no strict 'refs';
+        *{"A::$n"} = sub () { $v };
+    }
+    lift('A', $asrc, 'autodetectMirror');
+}
+{
+    @M::inflight = (); %A::SET = (); $A::NAME = 'nobody';
+    my ($cb, $weak, $called) = probe();
+    A->autodetectMirror($cb);
+    undef $cb;
+    ok(defined $$weak, 'control: a PENDING probe holds its callback');
+    my $h1 = shift @M::inflight;
+    $h1->{err}->($resp);                          # nothing on localhost:5000
+    ok(scalar @M::inflight == 1, 'precondition: the first candidate failed and the second is probed');
+    my $h2 = shift @M::inflight;
+    $h2->{ok}->($resp);                           # answers, but not MusicBrainz
+    ok($$called == 1 && !@M::inflight, 'precondition: NO mirror found, it called back once');
+    ok(exists $A::SET{ A::MB_AUTO_KEY() } && $A::SET{ A::MB_AUTO_KEY() } eq '',
+       'precondition: "none" is remembered, as before');
+    lives(sub { $h2->{err}->($resp) }, 'a STRAY second answer after the end is a no-op, not a crash');
+    ok($$called == 1 && !@M::inflight, 'and it neither calls back again nor probes again');
+    undef $h1; undef $h2;
+    ok(!defined $$weak, 'NO mirror: nothing holds its callback');
+}
+{
+    @M::inflight = (); %A::SET = (); $A::NAME = A::MB_PROBE_NAME();
+    my ($cb, $weak, $called) = probe();
+    A->autodetectMirror($cb);
+    undef $cb;
+    my $h = shift @M::inflight;
+    $h->{ok}->($resp);                            # the first candidate is MusicBrainz
+    ok($$called == 1 && !@M::inflight, 'precondition: a mirror found on the first candidate, called back once');
+    ok(($A::SET{ A::MB_AUTO_KEY() } // '') eq $A::MB_AUTO_CANDIDATES[0], 'precondition: and remembered');
+    lives(sub { $h->{ok}->($resp) }, 'a STRAY second MusicBrainz answer after the end is a no-op, not a crash');
+    ok($$called == 1 && !@M::inflight, 'and it does not call back a second time');
+    undef $h;
+    ok(!defined $$weak, 'a mirror FOUND: nothing holds its callback');
 }
 
 print "\n$pass passed, $fail failed\n";

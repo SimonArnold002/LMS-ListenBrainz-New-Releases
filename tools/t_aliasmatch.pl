@@ -112,7 +112,7 @@ eval "package $BR;\nuse strict; use warnings; use utf8;\n"
    . "sub _llRelType { undef }\n"
    . grabB(qw(_norm _stripFmt _asciiNorm _punctNorm _stripArtistPrefix _artistMatch _albumMatches
               _albumMatchesAlt _artistAltNames _streamId _cacheStream _stripStreamUrls
-              _missRetryAt _creditMbids _findPlayable _aggregateAlbums _trendingAlbumRel
+              _missRetryAt _creditMbids _spellQuery _findPlayable _aggregateAlbums _trendingAlbumRel
               _candTrackCount _tracklistTotal _sizeClass))
    . "1;" or die $@;
 
@@ -123,8 +123,9 @@ eval "package $API;\nuse strict; use warnings; use utf8;\n"
    . "sub peekTracklist { my (\$c, \$rg, \$id) = \@_; push \@main::PEEK, join('|', \$rg // '', \$id // ''); \$main::TRACKLIST }\n"
    . "sub _hostedGet { my (\$path, \$found, \$miss) = \@_; push \@HOSTED, \$path;\n"
    . "    my \$r = \$HOSTED{\$path}; return \$miss->() unless ref \$r eq 'HASH'; \$found->(\$r) }\n"
+   . "sub from_json { require JSON::PP; JSON::PP::decode_json(\$_[0]) }\n"
    . grabA(qw(splitArtistCredits _hostedSeg _foldEq getArtistAliases getArtistMbidByName
-              _primaryArtistMbid _parseTopReleaseGroups))
+              _primaryArtistMbid _parseTopReleaseGroups _parseMuSpy _padDate))
    . "1;" or die $@;
 
 my ($p, $f) = (0, 0);
@@ -608,7 +609,20 @@ section('4c. a band is ONE artist: the credit\'s MBID count decides the split (c
     is('...and credit_mbids holds the whole credit', $j->($CM->($rel)), 'andy-1,masal-1');
     is('...Blank & Jones: one MBID, so one artist', scalar(@{ $CM->($tRel->($by{'Wild Ones'})) }), 1);
     is('...a credit not known stays not known on the rel', $j->($CM->($tRel->($by{'Unmapped'}))), '(undef)');
+
+    # MuSpy rows name ONE artist, the one followed: one name, one MBID (code review
+    # 2026-10-23: the _creditMbids comment said they carry the whole credit). One MBID
+    # means no name search, which is right only while the name is that one artist's.
+    no strict 'refs';
+    my $muspy = \&{"${API}::_parseMuSpy"};
+    use strict 'refs';
+    my $mrows = $muspy->(bless { c => '[{"artist":{"name":"Andy Bell","mbid":"ANDY-1"},'
+                                    . '"name":"Common Primitives","mbid":"RG-1","type":"Album",'
+                                    . '"date":"2026-10-09"}]' }, 'T::Resp');
+    is('a MuSpy row carries the followed artist\'s ONE MBID', $j->($CM->($mrows->[0])), 'ANDY-1');
+    is('...under that one artist\'s name, not a joint credit', $mrows->[0]{artist_credit_name}, 'Andy Bell');
 }
+{ package T::Resp; sub content { $_[0]{c} } }
 
 section('4d. a NAME search\'s match must be the release\'s size (2026-10-22, measured on the live feed)');
 {
@@ -712,6 +726,15 @@ section('5. the wiring — the halves a driven resolver cannot see');
     }
     my $fp = grabB('_findPlayable');
     ok('_findPlayable hands the names to every service', $fp =~ /->\{run\}->\([^;]*\$album, \$alts\)/);
+    # The chars/octets rule has ONE copy (code review 2026-10-23: it was written out three
+    # times). Section 4b drives the album path; these two are not driven, so pin the call.
+    my $ft = grabB('_findPlayableTrack');
+    my $bc = grabB('_searchBandcampOnly');
+    ok('the album, track and Bandcamp searches all spell through _spellQuery, none inline',
+       $fp =~ /_spellQuery\(\$_, \$a->\{query_enc\}\)/
+       && $ft =~ /_spellQuery\(\$qRaw, \$a->\{query_enc\}\)/
+       && $bc =~ /_spellQuery\(\$q, 'bytes'\)/
+       && !grep { /utf8::(?:en|de)code\(\$q/ } $fp, $ft, $bc);
     my @calls = $BSRC =~ /(_findPlayable\(\$client, sub \{.*?\n\s*\}, [^;]*;)/sg;
     is('three _findPlayable call sites', scalar(@calls), 3);
     is('...and every one passes the artist MBID', scalar(grep { /artist_mbid/ } @calls), 3);

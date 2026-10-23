@@ -943,8 +943,32 @@ run_section '14. A CHUNK THAT NEVER CALLS BACK is given up by its watchdog (four
     is($done, 1, 'the lost chunk answering LATE does not call back again');
     is(sent(), 3, 'nor send anything');
     is(scalar(keys %{ $meta || {} }), 70, 'nor write into the result the caller already holds');
-    is(scalar(@REC_PUTS), $puts, 'nor into the store');
+    # Fifth code review 2026-10-23: the watchdog counts from the SEND, LMS's own timeout
+    # only from the resolved host, so a slow-but-alive chunk can answer after it. Its
+    # rows are good: keep them in the store, or the next build fetches them again.
+    is(scalar(@REC_PUTS), $puts + 50, 'but its 50 rows ARE kept in the store (the next build reads them)');
     is(scalar(@TIMERS), 0, 'no timer is left armed');
+    # Control: a lost chunk that FAILS late writes nothing, as any failure.
+    reset_world();
+    $api->getRecordingMetadata(mbids(10), sub {});
+    my $failLate = $REQUESTS[0];
+    fire_next();
+    answer_fail($failLate, 'late socket error');
+    is(scalar(@REC_PUTS), 0, 'control: a lost chunk failing late writes nothing to the store');
+    # A late SUCCESS MID-CHAIN, while the next chunk is in flight: the one case where
+    # $next is still defined, so only the settle gate stops a second advance.
+    reset_world();
+    ($done, $meta) = (0, undef);
+    $api->getRecordingMetadata(mbids(120), sub { $done++; $meta = shift });
+    my $midLost = $REQUESTS[0];
+    fire_next();
+    is(sent(), 2, 'MID-CHAIN: precondition: the lost chunk was given up, chunk 2 is in flight');
+    answer_ok($midLost);
+    is(sent(), 2, 'MID-CHAIN: the lost chunk ANSWERING late does not advance the chain a second time');
+    is(scalar(@REC_PUTS), 50, 'MID-CHAIN: and its rows go to the store');
+    answer_ok($REQUESTS[1]); answer_ok($REQUESTS[2]);
+    is($done, 1, 'MID-CHAIN: onDone fires exactly once');
+    is(scalar(keys %{ $meta || {} }), 70, 'MID-CHAIN: and the result holds only the chunks answered in time');
 
     # Inside a window the watchdog is a failure, not a 429: no retry.
     reset_world();

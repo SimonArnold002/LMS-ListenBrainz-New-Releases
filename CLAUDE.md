@@ -474,6 +474,98 @@ Ledger index row and §A2 `STREAMING ALIAS PASS` (AMENDED 2026-10-16) point here
       CLEARED, NO WRITER.** `_searchBandcamp` calls `$collect` as the last statement of Bandcamp's own callback,
       and `Plugins::Bandcamp::Search::search` is an HTTP search; nothing has been seen to call back and then
       throw. Re-raise only with a Bandcamp build that does.
+  - **FIFTH CODE REVIEW 2026-10-23** (scope `origin/dev...HEAD` = 2d03d5f..127a887, the 1.0.45 fix code). Simon:
+    "verify and look to fix". THREE FIXED, each shown red first, BUILT as 1.0.46 2026-10-23 (zip sha e4239188),
+    committed to dev 2026-10-23 with 1.0.47 (unpushed), INSTALLED 2026-10-23 (see Current Version). Numbered as Simon saw them:
+    1. **A chunk answering after its watchdog lost its rows — VERIFIED, FIXED (behaviour INTRODUCED by 1.0.45).**
+       The watchdog counts from the send; LMS arms the 15 s request timeout only after the host resolves, so a
+       slow lookup plus a slow answer lands past 20 s with good data. 1.0.45 dropped it whole, store included
+       (pinned by `t_recmetabackoff` §14 "nor into the store"), so the next build fetched the same 50 again. Now
+       `$live = $settle->()`: a late answer still writes `DB::recPut`, and still never touches `%meta` or calls
+       `$next` (`$next->() if $next && $live`, the order the §1b guard reads). The watchdog pad is unchanged: no pad
+       covers a DNS hang. Tests: §14 now requires the 50 rows stored, plus a control (a late FAILURE stores
+       nothing) and a new MID-CHAIN case (a late success while chunk 2 is in flight: no third send, rows stored,
+       result 70) (211 -> 217). **Anti-tested:** 1.0.45's shape 1 red; `%meta` gate removed 2 red; `$live` dropped
+       from the `$next` call 1 red (only the mid-chain case sees it: every other late answer comes after `$next`
+       is undef).
+    2. **`autodetectMirror`'s `$try` held itself — VERIFIED, FIXED (on `main` since before 0.9.149).** `my $try;
+       $try = sub {` on one line, which §1b's start-of-line scan never read. Runs at startup with no `mb_base_url`,
+       once per `MB_AUTO_TTL`. Now `undef $try` at both ends (none found, mirror found), and the three inner calls
+       guarded (`return unless $try` heads the success callback). MEASURED on `HEAD`: a stray second answer after
+       "none found" called the caller's callback A SECOND TIME; now a no-op. No writer for a stray answer (each
+       probe answers once); the guards are the 1.0.43 shape. Tests: `t_pumpcycle` §7 (57 -> 69: control, no mirror,
+       mirror found, stray error and stray MusicBrainz answers). **Anti-tested:** each `undef` removed 2 red; both
+       removed 4 red + §1b; each guard removed 1 red (in `t_pumpcycle` or §1b).
+    3. **§1b's `setTimer` self-hold check read one line only — FIXED (suite).** It now reads each `setTimer(` call
+       up to 6 lines, to its `;`. **Anti-tested:** `_warmReleaseDetails`' call split over three lines with its
+       `undef $finish` removed: the 1.0.45 scan went red ONLY on its count control (8 < 9), which a closure added
+       in the same change would hide; the new scan names `Browse.pm:4613 $finish never released`. The same widened
+       scan (finding 2) found `$try`; control 9 -> 10.
+    **Suites:** 42 exit 0 BY EXIT CODE (only `t_pumpcycle` and `t_recmetabackoff` changed count);
+    `singleflight_sync_check` 0; `matcher_sync_check` 1 (by design). Two candidates CLEARED, both against entries
+    already in this ledger:
+    - **"The `getRecordingMetadata` watchdog sends every remaining chunk past `wait_until` / BUILDING_MAX under a
+      hung DNS" — CLEARED, settled design.** Past the window the chain sends or drops each chunk "exactly as in
+      1.0.34" (the 1.0.35 entry), and the no-window callers must not change (Simon 2026-10-15, the revert). A
+      chunk lost to the watchdog costs 20 s where a timed-out one already cost 15 s, so the overrun is not new;
+      1.0.44 hung forever. Re-raise only with a live build that overran and what it broke.
+    - **"Wrap SimpleAsyncHTTP once with a settle-once watchdog for all 14 sites" — NOT NEW.** The gap is the
+      `SAME HOLE, OTHER REQUESTS` item (Raised, OPEN); a shared helper was chosen against in the THIRD review
+      ("a helper does not stop the next raw `killSpecific`; a suite does"). A remedy for that item when it is
+      taken up, not a finding.
+  - **SIXTH CODE REVIEW 2026-10-23** (scope `origin/dev...HEAD` = 2d03d5f..127a887 + the uncommitted 1.0.46 tree).
+    Simon: "verify and look to fix and check for any regressions and carriers and callers". FOUR FIXED, each shown
+    red first, BUILT as 1.0.47 2026-10-23 (zip sha f15c293a), committed to dev 2026-10-23 with 1.0.46 (unpushed), INSTALLED 2026-10-23 12:11:51 (catch-up warm 13/13
+    stages clean, no LBF log line). The late-answer path (finding 2) needs a Spotify refusal: ACCEPTED as fixed on the
+    suites until a user reports otherwise (Simon 2026-10-23: no Spotify subscription on the rig, so it cannot be
+    tested live). NOT owed as a live check. ONE CLEARED. Numbered as
+    Simon saw them:
+    1. **"An unchecked name-search match from the Trending gate is cached 7 days under the key the detail page
+       reads" — CLEARED ON EVIDENCE (no writer reaches another population).** `_streamId` keys on the release
+       MBID when there is one. The gate calls `_findPlayable` with `$mbid = ''`, so it keys on
+       `_norm(artist album)`, and `_trendingAlbumRel` carries no `release_mbid`, so ONLY the detail page opened
+       FROM THAT TRENDING ROW reads the entry, and that row is shown at all only because the gate kept the match:
+       the same decision the ledger already settles ("the Trending gate has none (so it keeps everything, as
+       before)", `THE NAME-SEARCH SIZE CHECK`). A For You / All Releases row keys on its `release_mbid` (always
+       present), so the same album opened from the fresh feed is resolved and size-checked on its own. MuSpy
+       rows have no `release_mbid`, but their artist is the ONE followed artist's name, never the stats row's
+       joint credit, so the keys differ for every credit that reaches a name search. The cold detail page where
+       the tracklist lands after the name hits is the stated "either unknown = keep" rule. Re-raise only with a
+       real album served the wrong match from a non-Trending row.
+    2. **A late answer re-armed a paced gap wakeup for a pass that had ended — VERIFIED, FIXED, at BOTH pumps.**
+       `_resolveTracks`' `$finish` never stopped `$gapTimer` (declared below it), and after the watchdog a late
+       answer still took the paced branch and armed a fresh `PACED_TRACK_GAP` wakeup. **The gate had the same
+       late re-arm**: its `$finish` stopped the pending one, then a late answer armed another (the review said
+       only that the gate's `$finish` kills it). Bounded (one 2 s timer, a no-op `$pump->() if $pump`), not a
+       leak, but work after the end. Fix: `$gapTimer` declared above `$finish` and stopped there; both paced
+       branches gain `$pump &&` (undef once finished). No behaviour change before the finish. Tests:
+       `t_pumpcycle` §1 (69 -> 74; it had pinned the old "arms the gap" as accepted), `t_spotifybackoff` §6
+       (125 -> 126). **Anti-tested:** the `_resolveTracks` guard removed 1 red, its `$finish` stop removed 1 red,
+       the gate guard removed 1 red, each only its own check.
+    3. **`_creditMbids`' comment said MuSpy rows carry the whole credit — FIXED (prose) + pinned.** `_parseMuSpy`
+       stores the ONE followed artist's MBID and name. The comment now says so and why it is right (one artist,
+       never split, only while the name is that artist's alone). `t_aliasmatch` 4c parses a MuSpy row through the
+       real `_parseMuSpy` (150 -> 152); a mutant carrying a second MBID 1 red.
+    4. **`t_timercycle` §1b accepted ANY guard on the line above a call — FIXED (suite).** Now a guard on the
+       call's own line, or the line above opening a block on that variable alone (`elsif ($pump) {`, the one real
+       site that relies on it). The pass message now says what the source rule can see (an `undef` in the sub, a
+       guard per call); WHERE the undef runs is `t_pumpcycle`'s behaviour checks, said beside it. **Anti-tested:**
+       `$next->() if $next;` turned into `my $seen = 1 if $next;` + a bare `$next->();`: the old rule passes it,
+       the new one names `API.pm getRecordingMetadata $next unguarded call`.
+    5. **The chars/octets query spelling written out three times — FIXED (cleanup).** One file-level
+       `_spellQuery($s, $enc)` (the comment moved with it); `_findPlayable` (per adapter), `_findPlayableTrack`
+       (per adapter, was `$qChars`/`$qBytes`) and `_searchBandcampOnly` (`'bytes'`) call it. Same output at every
+       site. **Carriers:** the four suites that lift these bodies died at exit 255 with no FAIL (`Undefined
+       subroutine`, the known trap) until each lifted `_spellQuery` too: `t_aliasmatch`, `t_detailflight`,
+       `t_pumpcycle`, `t_spotifybackoff`. New `t_aliasmatch` §5 wiring check (153): all three call it with their
+       encoding and none spells inline. **Anti-tested:** `_spellQuery` ignoring `query_enc` 1 red (4b, the album
+       path); the track path passing `'bytes'` 1 red (§5).
+    **Suites:** 42 exit 0 BY EXIT CODE (only `t_aliasmatch` 153, `t_pumpcycle` 74, `t_spotifybackoff` 126 changed
+    count); `singleflight_sync_check` 0; `matcher_sync_check` 1 (by design, the known `_albumMatches` slash-guard
+    gap; matcher untouched). **Build 1.0.47:** the same 57 entries in the same order, 765,802 bytes; the unzipped
+    archive diffs identical to the tree; `t_aliasmatch`, `t_pumpcycle`, `t_spotifybackoff`, `t_detailflight`,
+    `t_timercycle`, `t_loads` pass against the extracted files. `DEV_BUILD` 0, `RESET_CACHE_ON_BUILD` 0, no key
+    bumped.
 
 ## Cache priority refactor — working tree, 2026-09-08
 
@@ -1873,7 +1965,7 @@ because line numbers rot on the next edit.
 | One MusicBrainz queue + one community-API queue; Trending album search community-API ONLY; tracklists ListenBrainz-first (edition may differ ~1 in 10, accepted) | A2 | `ONE MUSICBRAINZ QUEUE, ONE COMMUNITY-API QUEUE` |
 | Streaming album match retries joint-credit parts and community-API aliases (ONE pass, clean misses only, tracks not covered); since 2026-10-16 that pass also SEARCHES each name in OUR joint credit ("Andy Bell & Masal" -> "Andy Bell", "Masal"; at most 3, not first pass, not VA); radio name lookup community API only, no MB fallback | A2 | `STREAMING ALIAS PASS` |
 | 1.0.38 code review 2026-10-21: ALL 5 findings FIXED 2026-10-22 (tree, not in the zip): timeout keeps found matches, the split needs 2+ credit MBIDs (`_creditMbids`), union in query order (`@slot`), `CREDIT_PARTS_MAX` comment, alts test asserts content; 6 candidates CLEARED with reasons (empty part search, inconclusive first pass, `DETAIL_TIMEOUT`, parallel Spotify searches, `@q == 1` non-array answer, `@parts` before the cache hit) | top | `CODE REVIEW 2026-10-21` |
-| A NAME search's match must be the release's size (track counts, `$sizeKeep`/`_ctc`, 2026-10-22, Simon); 1.0.40 INSTALLED 2026-10-22, the drop path has no live case (all real cases are Singles, hidden on the rig) and is ACCEPTED as fixed until a report (Simon); a name hit is one of OUR artists' same-titled other release, not another act; type labels rejected right releases; " / " split, the 3-name cap and band-fragment searches CLEARED on the same measurement; LB has no tracklist for new groups. Code review 2026-10-22 findings 4, 5, 6 FIXED (1.0.40), 3 CLEARED (the repeated credit search is answered from each service plugin's own response cache: Qobuz 300 s, TIDAL 1 h, Deezer 1 d, Spotty 1 h), 7 FIXED (t_detailflight lifts its constants, suite only), 2 DEFERRED (Simon: build only on a real failed release; it would change only where pass 2 gets its names, the whole-credit-first resolution stays): `THE REST OF THE 2026-10-22 REVIEW`. Second review 2026-10-22: `$svcTimer` timer leak CONFIRMED + FIXED 1.0.41 (on main since 0.9.41); the rest DISMISSED (Simon): video discs + 0-count divergence NO WRITER, `$ourSize` re-peek negligible, `_aggregateAlbums` first-row `credit_mbids` unseen: `SECOND CODE REVIEW 2026-10-22`. Third review 2026-10-22: the killed-timer cycle at 11 more sites, track-path late-loser timer, §6 stub convention, `_ctc` in the spec: ALL FIXED 1.0.42 (`t_timercycle.pl` guards the class); the self-calling closure cycle (`$pump`/`$next`/`$tryNext`, 6 sites) FIXED 1.0.43 (`t_pumpcycle.pl`, `t_timercycle.pl` §1b), `getRecordingMetadata`'s `$next` (left by the 1.0.35 decision) FIXED 1.0.44 at Simon's call 2026-10-23: `THIRD CODE REVIEW 2026-10-22`. Fourth review 2026-10-23: `getRecordingMetadata` watchdog, stale 1.0.42-44 states, `t_timercycle` §1b timer self-holds, dead `$onTimeout` fallback ALL FIXED 1.0.45 (INSTALLED 2026-10-23); the same no-watchdog hole on other `API.pm` requests Raised, OPEN; pass-closure-to-itself (settled design) and the Bandcamp answer-then-die double advance (no writer) CLEARED: `FOURTH CODE REVIEW 2026-10-23` | top | `THE NAME-SEARCH SIZE CHECK` |
+| A NAME search's match must be the release's size (track counts, `$sizeKeep`/`_ctc`, 2026-10-22, Simon); 1.0.40 INSTALLED 2026-10-22, the drop path has no live case (all real cases are Singles, hidden on the rig) and is ACCEPTED as fixed until a report (Simon); a name hit is one of OUR artists' same-titled other release, not another act; type labels rejected right releases; " / " split, the 3-name cap and band-fragment searches CLEARED on the same measurement; LB has no tracklist for new groups. Code review 2026-10-22 findings 4, 5, 6 FIXED (1.0.40), 3 CLEARED (the repeated credit search is answered from each service plugin's own response cache: Qobuz 300 s, TIDAL 1 h, Deezer 1 d, Spotty 1 h), 7 FIXED (t_detailflight lifts its constants, suite only), 2 DEFERRED (Simon: build only on a real failed release; it would change only where pass 2 gets its names, the whole-credit-first resolution stays): `THE REST OF THE 2026-10-22 REVIEW`. Second review 2026-10-22: `$svcTimer` timer leak CONFIRMED + FIXED 1.0.41 (on main since 0.9.41); the rest DISMISSED (Simon): video discs + 0-count divergence NO WRITER, `$ourSize` re-peek negligible, `_aggregateAlbums` first-row `credit_mbids` unseen: `SECOND CODE REVIEW 2026-10-22`. Third review 2026-10-22: the killed-timer cycle at 11 more sites, track-path late-loser timer, §6 stub convention, `_ctc` in the spec: ALL FIXED 1.0.42 (`t_timercycle.pl` guards the class); the self-calling closure cycle (`$pump`/`$next`/`$tryNext`, 6 sites) FIXED 1.0.43 (`t_pumpcycle.pl`, `t_timercycle.pl` §1b), `getRecordingMetadata`'s `$next` (left by the 1.0.35 decision) FIXED 1.0.44 at Simon's call 2026-10-23: `THIRD CODE REVIEW 2026-10-22`. Fourth review 2026-10-23: `getRecordingMetadata` watchdog, stale 1.0.42-44 states, `t_timercycle` §1b timer self-holds, dead `$onTimeout` fallback ALL FIXED 1.0.45 (INSTALLED 2026-10-23); the same no-watchdog hole on other `API.pm` requests Raised, OPEN; pass-closure-to-itself (settled design) and the Bandcamp answer-then-die double advance (no writer) CLEARED: `FOURTH CODE REVIEW 2026-10-23`. Fifth review 2026-10-23: a late `getRecordingMetadata` answer now keeps its rows in the store, `autodetectMirror` `$try` released + guarded, §1b reads one-line `my $x; $x = sub` and multi-line `setTimer`: ALL FIXED 1.0.46 (INSTALLED 2026-10-23); the watchdog overrunning `wait_until` (settled 1.0.35 design) and a shared SimpleAsyncHTTP wrapper (= the OPEN item) CLEARED: `FIFTH CODE REVIEW 2026-10-23`. Sixth review 2026-10-23: a late answer re-arming the paced gap wakeup (both pumps), the `_creditMbids` MuSpy comment, §1b's line-above guard, the three chars/octets copies (`_spellQuery`): ALL FIXED 1.0.47 (INSTALLED 2026-10-23; the Spotify late-answer path ACCEPTED on the suites until a user report, no Spotify on the rig, Simon); the Trending gate's unchecked name match reaching the detail page CLEARED (only the same Trending row reads that key): `SIXTH CODE REVIEW 2026-10-23` | top | `THE NAME-SEARCH SIZE CHECK` |
 | Connection Check failing ~3 min after a restart, and the server being slow then — NOT reproduced; the slowdown is server-wide and NOT attributable to LBF | B | `CONNECTION CHECK RIGHT AFTER A RESTART` |
 | 1.0.1 review: cached tracks arming paced timers, and the free pass keyed on the window instead of the refusal — both fixed in 1.0.2, installed. Closes those two defects only; `$pumping`, `$gapTimer` and the `'refused'` tag are open to review | C | `CLOSED IN THE 1.0.1 REVIEW —` |
 | 1.0.2 review: the follow-feed and trending warms were unpaced — `paced => $warm` (read at entry, before the detach), built and INSTALLED 1.0.3. Closes that defect only; the `$warm` reads are open to review | C | `CLOSED IN THE 1.0.2 REVIEW —` |
@@ -3042,6 +3134,30 @@ script as a `<meta refresh>` redirect to `README.html`. **Don't hand-edit `READM
 part of the plugin zip, so no zip rebuild / sha bump is needed when they change.
 
 ## Current Version
+
+**1.0.47** — BUILT 2026-10-23 (zip sha f15c293a, the same 57 entries, 765,802 bytes; unzipped archive diffs identical
+to the tree), committed to dev 2026-10-23 (one commit with 1.0.46, unpushed), **INSTALLED 2026-10-23** (restart 12:11:51, `Build changed (1.0.46 -> 1.0.47)`, all caches
+kept). The build-changed catch-up warm ran at 12:14:51 and all 13 stages finished by 12:15:32 (covers 7 requested,
+1,043 already warm; `genres_lastfm_all` 3 requested / 0 failed; follow feed skipped: no token); no LBF log line but
+the build-changed one. On 1.0.46: the four fixes of the sixth code review 2026-10-23, bullet
+`SIXTH CODE REVIEW 2026-10-23`: a late answer after the watchdog no longer arms a paced gap wakeup (`_resolveTracks`
+and the trending gate; `_resolveTracks`' `$finish` now stops a pending one), the `_creditMbids` comment on MuSpy rows,
+`t_timercycle` §1b's guard rule, and one `_spellQuery` for the chars/octets query spelling. No cache or key change;
+`DEV_BUILD` 0, `RESET_CACHE_ON_BUILD` 0. All 42 suites exit 0. Live check: nothing visible; the late-answer path
+needs a Spotify refusal during a watchdog-cut warm, and the rig has no Spotify subscription: ACCEPTED as fixed on
+the suites until a user reports otherwise (Simon 2026-10-23). Not owed as a live check.
+
+**1.0.46** — BUILT 2026-10-23 (zip sha e4239188, the same 57 entries, 765,461 bytes; unzipped archive diffs
+identical to the tree; `t_pumpcycle` (69), `t_recmetabackoff` (217), `t_timercycle` (10), `t_spotifybackoff`
+(125) pass against the extracted files), committed to dev 2026-10-23 (one commit with 1.0.47, unpushed), **INSTALLED 2026-10-23** (restart 11:32:21, `Build changed
+(1.0.45 -> 1.0.46)`, all caches kept). The build-changed catch-up warm ran at 11:35:21 and all 13 stages finished
+by 11:36:12 (covers 19 requested, `genres_lastfm_all` 11 requested / 0 failed, follow feed skipped: no token); no
+LBF line but the build-changed one, and no error or warning from anything since the restart. On 1.0.45: the three fixes of the fifth
+code review 2026-10-23, bullet `FIFTH CODE REVIEW 2026-10-23`: a `getRecordingMetadata` chunk answering after its
+watchdog now keeps its rows in the store (still not in the caller's result, still no second advance);
+`autodetectMirror`'s `$try` released and guarded; `t_timercycle` §1b reads `my $x; $x = sub {` and multi-line
+`setTimer` calls. No cache or key change; `DEV_BUILD` 0, `RESET_CACHE_ON_BUILD` 0. All 42 suites exit 0. Live
+check: nothing visible; the late-answer path needs a slow DNS lookup, so it stays suite-only.
 
 **1.0.45** — BUILT 2026-10-23 (zip sha e6e0591d, the same 57 entries in the same order, 765,263 bytes; unzipped
 archive diffs identical to the tree; `t_loads` (22), `t_pumpcycle` (57), `t_recmetabackoff` (211), `t_timercycle`

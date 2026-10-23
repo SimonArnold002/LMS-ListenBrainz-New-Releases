@@ -128,7 +128,7 @@ unlike(do { open my $me,'<',"$FindBin::Bin/t_detailflight.pl" or die $!; local $
        'this suite retypes neither constant');
 like(B::VA_MBID(),qr/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/,'VA_MBID comes from Browse.pm as an MBID');
 eval 'package Plugins::ListenBrainzFreshReleases::API; '.grab('API','splitArtistCredits');die $@ if $@;
-eval 'package B; no strict "vars"; '.grab('Browse','_findPlayable');die $@ if $@;
+eval 'package B; no strict "vars"; '.grab('Browse','_spellQuery').grab('Browse','_findPlayable');die $@ if $@;
 my @results;
 B::_findPlayable('player',sub{push @results,shift},'artist','album','id');
 B::_findPlayable('player',sub{push @results,shift},'artist','album','id');

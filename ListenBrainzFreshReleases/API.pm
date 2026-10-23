@@ -914,23 +914,28 @@ sub autodetectMirror {
     return $cb->() if defined $cache->get(MB_AUTO_KEY);
 
     my $i = 0;
+    # $try holds itself (the 1.0.43 class): released at both ends of the chain, and
+    # every call inside it guarded, so a stray answer after the end is a no-op.
     my $try; $try = sub {
         if ($i >= @MB_AUTO_CANDIDATES) {
+            undef $try;
             eval { $cache->set(MB_AUTO_KEY, '', MB_AUTO_TTL); 1 };   # none; don't re-probe today
             return $cb->();
         }
         my $base = $MB_AUTO_CANDIDATES[$i++];
         Slim::Networking::SimpleAsyncHTTP->new(
             sub {
+                return unless $try;   # the chain already ended
                 my $data = eval { from_json(shift->content) };
                 if (!$@ && ref $data eq 'HASH' && ($data->{name} // '') eq MB_PROBE_NAME) {
+                    undef $try;
                     eval { $cache->set(MB_AUTO_KEY, $base, MB_AUTO_TTL); 1 };
                     $log->info("Auto-detected local MusicBrainz mirror: $base");
                     return $cb->();
                 }
-                $try->();   # answered but not MusicBrainz -> next candidate
+                $try->() if $try;   # answered but not MusicBrainz -> next candidate
             },
-            sub { $try->() },   # unreachable / error -> next candidate
+            sub { $try->() if $try },   # unreachable / error -> next candidate
             { timeout => 3 }
         )->get($base . 'artist/' . MB_PROBE_MBID . '?fmt=json',
                'Accept' => 'application/json', 'User-Agent' => USER_AGENT());
@@ -2300,9 +2305,11 @@ sub getRecordingMetadata {
         my $url = BASE_URL . '/1/metadata/recording/?inc=artist%20release&recording_mbids=' . $safe;
 
         # THIS CHUNK ANSWERS ONCE: by its success callback, its error callback, or the
-        # watchdog, whichever comes first. A late answer after the watchdog is ignored
-        # whole: it must not advance the chain a second time, and it must not write into
-        # %meta, which the caller may already hold.
+        # watchdog, whichever comes first. A late answer after the watchdog must not
+        # advance the chain a second time, and must not write into %meta, which the
+        # caller may already hold. Its rows still go to the store: the watchdog counts
+        # from the send, LMS's own timeout only from the resolved host, so a slow chunk
+        # can answer after it with good data (fifth code review 2026-10-23).
         my ($settled, $watchdog) = (0);
         my $settle = sub {
             return 0 if $settled++;
@@ -2315,7 +2322,7 @@ sub getRecordingMetadata {
         my $http = Slim::Networking::SimpleAsyncHTTP->new(
             sub {
                 my $resp = shift;
-                return unless $settle->();
+                my $live = $settle->();   # 0: late (or stray); store only, see above
                 my $data = eval { from_json($resp->content) };
                 if ($@) {
                     $log->error("Recording metadata JSON parse error: $@");
@@ -2323,7 +2330,7 @@ sub getRecordingMetadata {
                     my %fresh;
                     _mergeRecordingMetadata(\%fresh, $data);
                     for my $mk (keys %fresh) {
-                        $meta{$mk} = $fresh{$mk};
+                        $meta{$mk} = $fresh{$mk} if $live;
                         # NO TTL — a row plus `fetched_at`, and the age policy on
                         # the read side above decides. The dated/dateless soft-hit
                         # rule (0.9.113) is preserved exactly; what is gone is any
@@ -2331,7 +2338,7 @@ sub getRecordingMetadata {
                         Plugins::ListenBrainzFreshReleases::DB::recPut($mk, %{ $fresh{$mk} });
                     }
                 }
-                $next->() if $next;
+                $next->() if $next && $live;
             },
             # A failed chunk shouldn't sink the rest — log and continue with what we have.
             sub {

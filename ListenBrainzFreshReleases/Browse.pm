@@ -2906,7 +2906,10 @@ sub _buildAlbumsData {
                                         # through a lockout in one turn. `_refused` rides on
                                         # the result hash for exactly this read.
                                         my $refusedNow = ref $res eq 'HASH' && $res->{_refused};
-                                        if ($warm && _spotifyBackingOff() && (!$pumping || $refusedNow)) {
+                                        # `$pump &&`: a late answer after the watchdog arms
+                                        # nothing for a gate that has ended (code review
+                                        # 2026-10-23; $finish stops one already pending).
+                                        if ($pump && $warm && _spotifyBackingOff() && (!$pumping || $refusedNow)) {
                                             $holding = 1;
                                             Slim::Utils::Timers::killSpecific($gapTimer) if $gapTimer;
                                             $gapTimer = Slim::Utils::Timers::setTimer(undef,
@@ -3604,12 +3607,17 @@ sub _resolveTracks {
     # synchronous last answer) is safe: Perl holds a running closure until it returns
     # (code review 2026-10-22; the precedent is coverStats's `undef $step`).
     my $pump;
+    # The one pending paced wakeup (see $pumping below). Declared up here so $finish can
+    # stop it: the watchdog can end the pass while one is pending, and the trending gate's
+    # $finish has always stopped its own (code review 2026-10-23).
+    my $gapTimer;
     my $finish = sub {
         return if $finished;
         $finished = 1;
         undef $pump;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;   # cancel the unused watchdog
         undef $watchdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
+        if ($gapTimer) { Slim::Utils::Timers::killSpecific($gapTimer); $gapTimer = undef; }
         # Also hand back the SOURCE tracks that didn't resolve (slot still 0/undef),
         # so the diagnostics view can list what couldn't be matched — but NOT the
         # ones dropped as already-owned ('owned' sentinel), which aren't a match gap.
@@ -3652,7 +3660,6 @@ sub _resolveTracks {
     # which is no gap at all. Only the wakeup clears it.
     my $pumping = 0;
     my $holding = 0;
-    my $gapTimer;
     $pump = sub {
         return if $finished || $pumping;
         $pumping = 1;
@@ -3721,7 +3728,9 @@ sub _resolveTracks {
                     # $deferLocal tick) burned the whole pass in one turn during a storm —
                     # every unresolved track spending a free pass on a search never sent,
                     # where pacing would have let Spotty's 2-7s lockout lapse after a few.
-                    if ($paced && _spotifyBackingOff() && (!$pumping || $refusedNow)) {
+                    # `$pump &&`: a late answer after the watchdog must not arm a wakeup
+                    # for a pass that has ended (code review 2026-10-23).
+                    if ($pump && $paced && _spotifyBackingOff() && (!$pumping || $refusedNow)) {
                         $holding = 1;
                         Slim::Utils::Timers::killSpecific($gapTimer) if $gapTimer;
                         $gapTimer = Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + PACED_TRACK_GAP,
@@ -8174,13 +8183,33 @@ my $albumDetailFlights;
 # The MBIDs of EVERY artist in a release's credit, for _findPlayable's joint-credit
 # test: `credit_mbids` where the row carries it (Trending / People You Follow, whose
 # artist_mbids holds only the primary artist, for the blocked-artist filter), else
-# the release's own artist_mbids (For You / All Releases / MuSpy carry the credit
-# there). A row with `credit_mbids` present but undef answers undef: not known.
+# the release's own artist_mbids (For You / All Releases carry the whole credit
+# there). A MuSpy row names ONE artist, the one followed, and carries that artist's
+# one MBID (API::_parseMuSpy), so it reads as one artist and its name is never split:
+# right only while its artist_credit_name is that artist's name alone, not a joint
+# credit (pinned in t_aliasmatch.pl 4c). A row with `credit_mbids` present but undef
+# answers undef: not known.
 sub _creditMbids {
     my ($rel) = @_;
     return undef unless ref $rel eq 'HASH';
     return (ref $rel->{credit_mbids} eq 'ARRAY' ? $rel->{credit_mbids} : undef) if exists $rel->{credit_mbids};
     return ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids} : undef;
+}
+
+# A search query in the spelling one service's search wants, by its adapter's
+# query_enc. The service plugins' URL layers differ: Qobuz escapes with
+# uri_escape_utf8 and Tidal transliterates with Text::Unidecode, both needing
+# CHARACTER strings (octets double-encode: "Sigur Rós" searched as "Sigur RÃ³s" ->
+# junk/empty results; found + fixed in the Discography plugin 2026-07-10), and Spotty
+# also escapes with uri_escape_utf8, so it is in the character camp; Deezer's
+# complex_to_query and Bandcamp want OCTETS. No query_enc = octets. The ONE copy of
+# this rule: the album search, the track search and the manual Bandcamp search all
+# call it (code review 2026-10-23; it had been written out three times).
+sub _spellQuery {
+    my ($s, $enc) = @_;
+    if (($enc || 'bytes') eq 'chars') { utf8::decode($s) unless utf8::is_utf8($s) }   # no-op if not valid UTF-8
+    else                              { utf8::encode($s) if utf8::is_utf8($s) }
+    return $s;
 }
 
 sub _findPlayable {
@@ -8224,20 +8253,8 @@ sub _findPlayable {
     # normaliser turns punctuation into spaces, which mangles stylised artist names
     # ("P!nk" -> "p nk", "will.i.am" -> "will i am") so the service's own search
     # can't find them — the same bug that lost the L.U.C.K.Y track. Normalisation
-    # stays for our _albumMatches validation only. Built in BOTH spellings: the
-    # service plugins' URL layers differ — Qobuz escapes with uri_escape_utf8 and
-    # Tidal transliterates with Text::Unidecode, both needing CHARACTER strings
-    # (octets double-encode: "Sigur Rós" searched as "Sigur RÃ³s" -> junk/empty
-    # results; found + fixed in the Discography plugin 2026-07-10) — Spotty also
-    # escapes with uri_escape_utf8, so it's in the character camp — while
-    # Deezer's complex_to_query and Bandcamp want OCTETS. Each adapter's
-    # query_enc picks its spelling at the call site.
-    my $spell = sub {
-        my ($s, $enc) = @_;
-        if (($enc || 'bytes') eq 'chars') { utf8::decode($s) unless utf8::is_utf8($s) }   # no-op if not valid UTF-8
-        else                              { utf8::encode($s) if utf8::is_utf8($s) }
-        return $s;
-    };
+    # stays for our _albumMatches validation only. Each adapter's query_enc picks
+    # its spelling (_spellQuery) at the call site.
 
     # THE NAMES INSIDE A JOINT CREDIT (2026-10-16, Simon: "Andy Bell & Masal –
     # Common Primitives" missed; "its in qobuz under each artist"). MusicBrainz
@@ -8513,7 +8530,7 @@ sub _findPlayable {
                 $resolve->();
             };
 
-            my @q = map { $spell->($_, $a->{query_enc}) } @queries;
+            my @q = map { _spellQuery($_, $a->{query_enc}) } @queries;
             # ONE PATH for one query and for several (code review 2026-10-22, finding 6:
             # a separate one-query path had drifted from this one, and the name-search
             # size check had to be written into both). The service settles once every
@@ -9410,8 +9427,7 @@ sub _searchBandcampOnly {
         return if $done;   # watchdog (or a match) already finished us — don't start another search
         my $q = shift @queries;
         unless (defined $q) { $finish->([]); return; }   # queries exhausted → no match
-        my $queryEnc = $q;
-        utf8::encode($queryEnc) if utf8::is_utf8($queryEnc);
+        my $queryEnc = _spellQuery($q, 'bytes');   # Bandcamp wants octets
         $log->info("manual bandcamp: trying '$q'");
         eval {
             $bc->{run}->($client, $queryEnc, $artistNorm, $albumNorm, 'Bandcamp', sub {
@@ -9709,13 +9725,9 @@ sub _findPlayableTrack {
     # confirmed against Tidal: it returns "L.U.C.K.Y" for the raw query but not for
     # the spaced one. Normalisation is only for OUR match validation (_trackMatches);
     # the outgoing query must stay faithful to what the service indexed.
-    # Both spellings, per-adapter query_enc — see the album-search site's note
-    # (Qobuz/Tidal/Spotify need characters, Deezer/Bandcamp octets).
+    # Spelled per adapter by its query_enc (_spellQuery: Qobuz/Tidal/Spotify need
+    # characters, Deezer/Bandcamp octets).
     my $qRaw       = join(' ', grep { length } $artist, $title);
-    my $qChars     = $qRaw;
-    utf8::decode($qChars) unless utf8::is_utf8($qChars);   # no-op if not valid UTF-8
-    my $qBytes     = $qRaw;
-    utf8::encode($qBytes) if utf8::is_utf8($qBytes);
 
     # A title is the one thing we always need; missing streaming adapters is NOT
     # fatal — the library may still satisfy the track (handled below), so don't
@@ -9944,7 +9956,7 @@ sub _findPlayableTrack {
                 $settle->(undef);   # inconclusive, not a confirmed miss
             });
 
-            my $queryEnc = ($a->{query_enc} || 'bytes') eq 'chars' ? $qChars : $qBytes;
+            my $queryEnc = _spellQuery($qRaw, $a->{query_enc});
             eval { $a->{runTrack}->($client, $queryEnc, $artistNorm, $titleNorm, $album, $settle, $title); 1 } or do {
                 $log->warn("track-match $svc failed: $@");
                 $settle->(undef);   # inconclusive, not a confirmed miss
