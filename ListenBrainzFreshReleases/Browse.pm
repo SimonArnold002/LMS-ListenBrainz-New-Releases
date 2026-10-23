@@ -1973,10 +1973,13 @@ sub _fanFollowers {
     # this is the same reasoning applied to a PARTIAL fan-out, which looked exactly
     # like a complete one from here.
     my $cut = 0;
+    my $pump;   # declared here so $finish can let go of it (see _resolveTracks)
     my $finish = sub {
         return if $fin;
         $fin = 1;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+        undef $watchdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
+        undef $pump;       # the pump calls itself through this variable (see _resolveTracks)
         $onAll->(\%result, $cut);
     };
     $watchdog = Slim::Utils::Timers::setTimer(undef, time() + FANOUT_DEADLINE, sub {
@@ -1987,7 +1990,6 @@ sub _fanFollowers {
     });
 
     my $pumping = 0;
-    my $pump;
     $pump = sub {
         return if $fin;
         # Re-entrancy guard: with per-user stats cached (warm run), $fetch calls back
@@ -2004,7 +2006,8 @@ sub _fanFollowers {
                 return if $fin;
                 $result{$u} = shift || [];
                 $active--; $done++;
-                ($done >= $total) ? $finish->() : $pump->();
+                if ($done >= $total) { $finish->() }
+                elsif ($pump)        { $pump->() }
             });
         }
         $pumping = 0;
@@ -2817,8 +2820,10 @@ sub _buildAlbumsData {
                         my $pumping = 0;
                         my $holding = 0;   # a paced wakeup is pending — see the track pump
                         my $gapTimer;
+                        my $pump;   # declared here so $finish can let go of it (see _resolveTracks)
                         my $finish = sub {
                             return if $finished; $finished = 1;
+                            undef $pump;   # the pump calls itself through this variable (see _resolveTracks)
                             # A pending paced wakeup outlives the pass it belonged to unless
                             # this runs — the watchdog finishes ahead of it by construction.
                             if ($gapTimer) { Slim::Utils::Timers::killSpecific($gapTimer); $gapTimer = undef; }
@@ -2851,7 +2856,6 @@ sub _buildAlbumsData {
                         # 60 more searches into a closed quota locks the user out of their
                         # own Spotify. The 30s window means the common case never gets here.
                         my $watchdog = Slim::Utils::Timers::setTimer(undef, time() + PLAYLIST_TIMEOUT, sub { $timedOut = 1; $finish->() });
-                        my $pump;
                         $pump = sub {
                             return if $finished || $pumping;
                             $pumping = 1;
@@ -2882,6 +2886,7 @@ sub _buildAlbumsData {
                                     $active--; $completed++;
                                     if ($completed >= $total || ($kept >= TRENDING_MAX && $active == 0)) {
                                         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+                                        undef $watchdog;   # drop our copy of the watcher (see _findPlayable)
                                         $finish->();
                                     }
                                     elsif ($kept < TRENDING_MAX) {
@@ -2906,12 +2911,12 @@ sub _buildAlbumsData {
                                             Slim::Utils::Timers::killSpecific($gapTimer) if $gapTimer;
                                             $gapTimer = Slim::Utils::Timers::setTimer(undef,
                                                 Time::HiRes::time() + PACED_TRACK_GAP,
-                                                sub { $gapTimer = undef; $holding = 0; $pump->() unless $finished });
+                                                sub { $gapTimer = undef; $holding = 0; $pump->() if $pump });
                                         }
                                         elsif ($pumping) {
                                             # synchronous cache hit — the loop that launched this continues
                                         }
-                                        else { $pump->(); }
+                                        elsif ($pump) { $pump->(); }   # undef once finished: a late answer
                                     }
                                 }, $a->{artist}, $a->{title}, '', $force, $a->{year}, $a->{type}, $a->{artist_mbid},
                                    $a->{credit_mbids}, $a->{release_group_mbid});
@@ -3590,10 +3595,21 @@ sub _resolveTracks {
     # Set by the watchdog BEFORE it finishes the pass — see the note at the $done
     # call below for why the caller has to be able to tell the two apart.
     my $timedOut = 0;
+    # THE PUMP CALLS ITSELF THROUGH $pump, so its closure holds its own variable: a cycle
+    # Perl never collects (the 0.9.95 class), which kept every resolve's tracks, slots and
+    # $done alive for the life of the server. $finish is the one exit, so it lets go,
+    # which is why $pump is declared up here. A late answer (after the watchdog) still
+    # reaches the call sites below, so each calls the pump only `if $pump`: a no-op then,
+    # exactly as the pump's own `return if $finished` was. Undefining it while it runs (a
+    # synchronous last answer) is safe: Perl holds a running closure until it returns
+    # (code review 2026-10-22; the precedent is coverStats's `undef $step`).
+    my $pump;
     my $finish = sub {
         return if $finished;
         $finished = 1;
+        undef $pump;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;   # cancel the unused watchdog
+        undef $watchdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
         # Also hand back the SOURCE tracks that didn't resolve (slot still 0/undef),
         # so the diagnostics view can list what couldn't be matched — but NOT the
         # ones dropped as already-owned ('owned' sentinel), which aren't a match gap.
@@ -3637,7 +3653,6 @@ sub _resolveTracks {
     my $pumping = 0;
     my $holding = 0;
     my $gapTimer;
-    my $pump;
     $pump = sub {
         return if $finished || $pumping;
         $pumping = 1;
@@ -3710,12 +3725,12 @@ sub _resolveTracks {
                         $holding = 1;
                         Slim::Utils::Timers::killSpecific($gapTimer) if $gapTimer;
                         $gapTimer = Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + PACED_TRACK_GAP,
-                            sub { $gapTimer = undef; $holding = 0; $pump->() unless $finished });
+                            sub { $gapTimer = undef; $holding = 0; $pump->() if $pump });
                     }
                     elsif ($pumping) {
                         # synchronous cache hit — the loop that launched this continues
                     }
-                    else {
+                    elsif ($pump) {   # undef once finished: a late answer starts nothing
                         $pump->();
                     }
                 }
@@ -3920,6 +3935,7 @@ sub warmFeeds {
     my $finish = sub {
         return if $fired++;
         Slim::Utils::Timers::killSpecific($wdog) if $wdog;
+        undef $wdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
         $releaseLastfm->();
         $onDone->() if ref $onDone eq 'CODE';
     };
@@ -5204,6 +5220,10 @@ sub warmCache {
             my $next;
             $next = sub {
                 my $pl = shift @queue or do {
+                    # The chain calls itself through $next: let go at its one end, or the
+                    # closure and every playlist it walked live for the life of the server
+                    # (see _resolveTracks). Each step calls it once, so nothing follows.
+                    undef $next;
                     _stage('end', 'playlists', 'done', "$nPl playlist(s)", $transient);
                     _dbg("warm: playlists done");
                     # Then warm the follow feed (a no-op without a token), then the
@@ -5259,7 +5279,7 @@ sub warmCache {
                         my $have = (!$force && $cache->get($rkey)) || undef;
                         if (($have && ($have->{matched} // 0) >= ($have->{total} // 0))
                             || !$client || !@$tracks) {
-                            $next->();
+                            $next->() if $next;
                             return;
                         }
                         _dbg("warm: $pl->{mbid} cached at " . ($have->{matched} // '?')
@@ -5297,11 +5317,11 @@ sub warmCache {
                                 . " ($lib library)"
                                 . ($inconclusive ? " ($inconclusive inconclusive)" : "")
                                 . ($timedOut ? " (WATCHDOG cut the pass — short TTL)" : ""));
-                            $next->();
+                            $next->() if $next;
                         }, undef, $force, timeout => PLAYLIST_RESOLVE_TIMEOUT, paced => 1);
                         });
                     },
-                    sub { $next->() },
+                    sub { $next->() if $next },
                 );
             };
             $next->();
@@ -7343,6 +7363,7 @@ sub _releaseDetail {
         return if !$force && $pending > 0;   # $force (watchdog) renders regardless
         $done = 1;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;   # cancel the unused watchdog
+        undef $watchdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
         $releaseLastfm->();
         # ONE "Genres" line, and ONE source for it: the ladder's answer, peeked out
         # of the store below. There is no second genre lookup on this page — the
@@ -8446,6 +8467,10 @@ sub _findPlayable {
                 $settled = 1;
                 $servicesPending--;
                 Slim::Utils::Timers::killSpecific($svcTimer) if $svcTimer;   # cancel this service's timeout
+                # killSpecific frees only LMS's own copy of the watcher; ours closes the cycle
+                # watcher -> timer sub -> $settle -> $svcTimer, which kept every search alive
+                # (code review 2026-10-22).
+                undef $svcTimer;
                 return if $resolved; # still release the background tail counter
                 # undef arg = the service couldn't be queried (no API handler / timeout /
                 # error / broken renderer) → contributes no match, but INCONCLUSIVELY (a
@@ -8494,6 +8519,7 @@ sub _findPlayable {
             # found are kept rather than dropped (code review 2026-10-21).
             my $onTimeout;
             $svcTimer = Slim::Utils::Timers::setTimer(undef, time() + STREAM_SVC_TIMEOUT, sub {
+                undef $svcTimer;   # fired: drop our copy of the watcher (see $settle)
                 return if $settled;
                 $log->warn("play-via $svc timed out") unless $resolved;
                 return $onTimeout->() if $onTimeout;
@@ -9322,9 +9348,12 @@ sub _searchBandcampOnly {
 
     my $done   = 0;
     my $bcTimer;
+    my $tryNext;   # declared here so $finish can let go of it (see _resolveTracks)
     my $finish = sub {
         return if $done; $done = 1;
+        undef $tryNext;   # it calls itself through this variable (see _resolveTracks)
         Slim::Utils::Timers::killSpecific($bcTimer) if $bcTimer;   # cancel the unused watchdog
+        undef $bcTimer;   # our copy closes a cycle with the timer sub (see _findPlayable)
         my @items = (ref $_[0] eq 'ARRAY') ? @{ $_[0] } : ();
         return $noMatch->() unless @items;
 
@@ -9377,7 +9406,6 @@ sub _searchBandcampOnly {
     # Try each query in turn; the FIRST with a match wins (so the common combined
     # query still does a single search — extra searches happen only on a miss).
     # These run on a deliberate user tap, so a few sequential searches are fine.
-    my $tryNext;
     $tryNext = sub {
         return if $done;   # watchdog (or a match) already finished us — don't start another search
         my $q = shift @queries;
@@ -9388,10 +9416,11 @@ sub _searchBandcampOnly {
         eval {
             $bc->{run}->($client, $queryEnc, $artistNorm, $albumNorm, 'Bandcamp', sub {
                 my @m = (ref $_[0] eq 'ARRAY') ? @{ $_[0] } : ();
-                @m ? $finish->(\@m) : $tryNext->();
+                # undef once finished: a search answering after the budget starts nothing
+                @m ? $finish->(\@m) : $tryNext ? $tryNext->() : ();
             }, $album);
             1;
-        } or do { $log->warn("manual bandcamp search failed: $@"); $tryNext->(); };
+        } or do { $log->warn("manual bandcamp search failed: $@"); $tryNext->() if $tryNext; };
     };
 
     # One overall watchdog covering all attempts (scaled by the query count, capped)
@@ -9882,9 +9911,15 @@ sub _findPlayableTrack {
             my $settled = 0;
             my $svcTimer;
             my $settle  = sub {
-                return if $settled || $resolved;
+                return if $settled;
                 $settled = 1;
+                # Cancel this service's timeout BEFORE the $resolved check, as the album
+                # path does: once a higher-priority service has won, a late answer here
+                # must still stop its own timer, or it stays armed for
+                # STREAM_SVC_TIMEOUT holding the whole resolve (code review 2026-10-22).
                 Slim::Utils::Timers::killSpecific($svcTimer) if $svcTimer;   # cancel this service's timeout
+                undef $svcTimer;   # our copy closes a cycle with the timer sub (see _findPlayable)
+                return if $resolved;
                 # undef arg = the service couldn't be queried (no API handler / timeout
                 # / error) → contributes no match, but INCONCLUSIVELY (not a real miss).
                 if (!defined $_[0]) {
@@ -9903,6 +9938,7 @@ sub _findPlayableTrack {
             };
 
             $svcTimer = Slim::Utils::Timers::setTimer(undef, time() + STREAM_SVC_TIMEOUT, sub {
+                undef $svcTimer;   # fired: drop our copy of the watcher (see _findPlayable)
                 return if $settled || $resolved;
                 $log->warn("track-match $svc timed out");
                 $settle->(undef);   # inconclusive, not a confirmed miss
@@ -11303,6 +11339,7 @@ sub _warmLastfm {
         my $next = sub {
             return if $settled++;
             Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+            undef $watchdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
             $lastfmRequestBusy = 0;
             $lastfmNextAt = time() + 1;
             Slim::Utils::Timers::setTimer(undef, $lastfmNextAt, $self, $self);

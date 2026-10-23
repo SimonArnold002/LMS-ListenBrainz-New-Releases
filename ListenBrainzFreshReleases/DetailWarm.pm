@@ -98,6 +98,10 @@ sub _tick {
         my ($retry, $note, $work) = @_;
         return if $finished++;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+        # killSpecific frees only LMS's own copy of the watcher; ours closes the cycle
+        # watcher -> timer sub -> $done -> $watchdog, which kept every job (and its
+        # release) alive after the queue let go of it.
+        undef $watchdog;
         $self->{active} = 0;
         if ($retry) {
             $job->{at} = Time::HiRes::time() + $retry;

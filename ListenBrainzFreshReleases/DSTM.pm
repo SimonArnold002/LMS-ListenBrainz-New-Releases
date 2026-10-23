@@ -296,13 +296,17 @@ sub _resolveArtistMbids {
     my $completed = 0;
     my $finished  = 0;
 
+    # The pump calls itself through $pump, so its closure holds its own variable: a
+    # cycle Perl never collects, keeping every top-up's list alive. $finish lets go
+    # (Browse::_resolveTracks has the full note); declared first so it can.
+    my $pump;
     my $finish = sub {
         return if $finished; $finished = 1;
+        undef $pump;
         my %seen;
         $done->([ grep { length && !$seen{$_}++ } @mbids ]);
     };
 
-    my $pump;
     $pump = sub {
         return if $finished;
         while ($active < MBID_RESOLVE_CONCURRENCY && $next < $total) {
@@ -313,7 +317,8 @@ sub _resolveArtistMbids {
                 push @mbids, lc $m if $m;
                 $active--;
                 $completed++;
-                ($completed >= $total) ? $finish->() : $pump->();
+                if ($completed >= $total) { $finish->() }
+                elsif ($pump)             { $pump->() }
             };
             # Inline MBID needs no lookup — complete it immediately (still counts
             # against $active so the loop accounts for it before resolving).

@@ -787,6 +787,9 @@ sub _hostedSend {
     my $release = sub {
         return if $settled++;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+        # killSpecific frees only LMS's own copy of the watcher; ours (captured here and
+        # by the watchdog sub) closes a cycle that kept every request's job alive.
+        undef $watchdog;
         $hostedInFlight = 0;
         _hostedPump();
     };
@@ -2258,12 +2261,17 @@ sub getRecordingMetadata {
     my @chunks;
     push @chunks, [ splice(@need, 0, METADATA_CHUNK) ] while @need;
 
+    # $next calls itself through its own variable, so it holds itself (the 0.9.95 class,
+    # third code review 2026-10-22): the chain's ONE end, the empty queue, lets go of it,
+    # and every call inside is guarded. Perl keeps a running closure alive until it
+    # returns, so the undef is safe there. Nothing calls $next after that end (each chunk
+    # answers once, on one callback); the guards make a stray call a no-op, not a crash.
     my $next;
     $next = sub {
         my ($attempt) = @_;
         $attempt ||= 1;
         my $chunk = shift @chunks;
-        unless ($chunk) { $onDone->(\%meta); return; }
+        unless ($chunk) { undef $next; $onDone->(\%meta); return; }
 
         # wait_until only: another caller's deadline is waited out when it ends inside
         # the window. The chunk goes back to the head of the queue meanwhile.
@@ -2272,7 +2280,7 @@ sub getRecordingMetadata {
             if ($wait > 0 && Time::HiRes::time() + $wait <= $until) {
                 unshift @chunks, $chunk;
                 Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $wait,
-                                              sub { $next->($attempt) });
+                                              sub { $next->($attempt) if $next });
                 return;
             }
         }
@@ -2301,7 +2309,7 @@ sub getRecordingMetadata {
                         Plugins::ListenBrainzFreshReleases::DB::recPut($mk, %{ $fresh{$mk} });
                     }
                 }
-                $next->();
+                $next->() if $next;
             },
             # A failed chunk shouldn't sink the rest — log and continue with what we have.
             sub {
@@ -2320,12 +2328,12 @@ sub getRecordingMetadata {
                                            $in, $attempt)) if $log->is_info;
                         unshift @chunks, $chunk;
                         Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $in,
-                                                      sub { $next->($attempt + 1) });
+                                                      sub { $next->($attempt + 1) if $next });
                         return;
                     }
                 }
                 $log->warn("Recording metadata chunk failed: " . ($resp->error // '?'));
-                $next->();
+                $next->() if $next;
             },
             { timeout => 15 }
         );
@@ -3587,6 +3595,7 @@ sub _mbSend {
         return if $settled++;
         return unless $public;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+        undef $watchdog;   # our copy closes a cycle with the watchdog sub (see _hostedSend)
         $mbInFlight = 0;
         _mbPump();
     };

@@ -851,6 +851,170 @@ ok(D::_detailPriorityBusy(), 'it pauses while Spotify is refusing — its jobs a
 $D::BACKING_OFF = 0;
 ok(!D::_detailPriorityBusy(), 'and resumes on its own when the window expires');
 
+# =============================================================================
+section("6. a service's timeout timer is freed once it settles or fires (code review 2026-10-22)");
+# =============================================================================
+# LMS 9.1 Slim::Utils::Timers::_makeTimer, in shape: the watcher's callback closes over
+# the watcher and our sub, _storeTimer keeps only a WEAK copy, and killSpecific / a
+# firing undef the callback's own copy. Anything still holding a watcher after that is
+# ours: $svcTimer, captured by $settle, which the timer sub captures. That cycle kept
+# every search's results alive for the life of the server (on main since 0.9.41).
+{
+    package T::Watcher;
+    sub new { bless { cb => $_[1] }, $_[0] }
+    sub cb  { $_[0]{cb} }
+}
+{
+    require Scalar::Util;
+    my (@slot, @all);   # LMS's weak store, and every watcher made (weak), to ask after
+    no warnings 'redefine';
+    # LMS's calling convention too: setTimer($obj, $when, $sub, @args) runs
+    # $sub->($obj, @args). A stub that drops them cannot catch a timer sub that reads
+    # its arguments (the 0.9.176 chunked-ingest break).
+    local *Slim::Utils::Timers::setTimer = sub {
+        my ($obj, $when, $sub, @args) = @_;
+        my $w;
+        $w = T::Watcher->new(sub {
+            if (($_[0] // '') eq 'KILL') { undef $w; return }
+            $sub->($obj, @args);
+            undef $w;
+        });
+        push @slot, [ $w, $when ];
+        push @all, $w;
+        Scalar::Util::weaken($slot[-1][0]);
+        Scalar::Util::weaken($all[-1]);
+        return $w;
+    };
+    local *Slim::Utils::Timers::killSpecific = sub {
+        my ($w) = @_;
+        for my $i (0 .. $#slot) {
+            next unless defined $slot[$i][0] && $slot[$i][0] == $w;
+            $w->cb->('KILL');
+            splice @slot, $i, 1;
+            return;
+        }
+    };
+    my $fire = sub {
+        local $main::NOW = $main::NOW + 60;
+        for my $s (@slot) { my $w = $s->[0]; $w->cb->() if $w && $s->[1] <= $main::NOW }
+    };
+    my $alive = sub { scalar grep { defined } @all };
+    my $start = sub { @slot = (); @all = (); %T::Cache::D = (); %T::KCache::D = () };
+
+    # The album path: a service that answers, then one that never does.
+    $start->();
+    my $res;
+    B::_findPlayable('player', sub { $res = shift }, 'Artist', 'Album', 'id');
+    # Two: the service's timeout, and SingleFlight's own flight timer (the real module).
+    is($alive->(), 2, 'control: a pending album search holds its timers');
+    $_->(undef) for @B::searches;
+    @B::searches = ();   # the service lets go of its callback, as a real one does
+    ok(ref $res eq 'HASH', 'precondition: the answered album search called back');
+    is($alive->(), 0, 'an ANSWERED album search: nothing holds its timer');
+
+    $start->();
+    $res = undef;
+    B::_findPlayable('player', sub { $res = shift }, 'Artist', 'Album', 'id');
+    @B::searches = ();   # the service never answers and drops its callback
+    $fire->();
+    ok(ref $res eq 'HASH', 'precondition: the album search was settled by its timeout');
+    is($alive->(), 0, 'a TIMED-OUT album search: nothing holds its timer');
+
+    # The track path, the same two ways.
+    $start->();
+    my @args;
+    K::_findPlayableTrack('player', sub { @args = @_ }, 'Artist', 'Title', undef, undef, 0, 'never');
+    is($alive->(), 1, 'control: a pending track search holds its timer');
+    $_->(undef) for @K::searches;
+    @K::searches = ();
+    ok(scalar @args, 'precondition: the answered track search called back');
+    is($alive->(), 0, 'an ANSWERED track search: nothing holds its timer');
+
+    $start->();
+    @args = ();
+    K::_findPlayableTrack('player', sub { @args = @_ }, 'Artist', 'Title', undef, undef, 0, 'never');
+    @K::searches = ();
+    $fire->();
+    ok(scalar @args, 'precondition: the track search was settled by its timeout');
+    is($alive->(), 0, 'a TIMED-OUT track search: nothing holds its timer');
+
+    # A higher-priority service WINS while a lower one is still out. When the lower
+    # one answers late its timer must stop THEN, not STREAM_SVC_TIMEOUT later: the
+    # track $settle used to return on $resolved before its kill (third code review
+    # 2026-10-22), the case the 1.0.41 note left unpinned.
+    {
+        my (@first, @second);
+        no warnings 'redefine';
+        local *K::_orderedAdapters = sub { (
+            { name => 'Qobuz',   runTrack => sub { push @first,  $_[5] } },
+            { name => 'Spotify', runTrack => sub { push @second, $_[5] } },
+        ) };
+        $start->();
+        @args = ();
+        K::_findPlayableTrack('player', sub { @args = @_ }, 'Artist', 'Title', undef, undef, 0, 'never');
+        is($alive->(), 2, 'control: two services out, two timers');
+        $_->([{ url => 'qobuz://1.flac' }]) for @first;
+        @first = ();
+        ok(ref $args[0] eq 'HASH' && ($args[0]{url} // '') eq 'qobuz://1.flac',
+           'precondition: the higher-priority service won');
+        is($alive->(), 1, "control: the loser's timer is armed while it is still out");
+        $_->(undef) for @second;
+        @second = ();
+        is($alive->(), 0, 'a LATE loser stops its own timer once a higher service has won');
+    }
+
+    # THE TRENDING-ALBUMS GATE'S PUMP calls itself through $pump, the 0.9.95 cycle that
+    # held every gate's albums and its caller's callback for good (fixed 1.0.43). The
+    # other sites of the class are pinned in t_pumpcycle.pl; the gate's harness is here.
+    # Observable: the callback handed to _buildAlbumsData, kept WEAK. After a watchdog
+    # finish a late answer still reaches the pump's call sites, which must be a no-op.
+    my $gate = sub {
+        my (%o) = @_;
+        $start->();
+        @G::launched = (); @G::inflight = ();
+        $G::cache->{d} = {}; %G::BUILDING = ();
+        $G::BACKING_OFF = 0; $G::CACHED = $o{cached} || 0; $G::REFUSED = 0;
+        @G_ROWS = map { { release_group_mbid => sprintf('mb-%02d', $_), title => "Album $_",
+                          artist => "Artist $_", artist_mbid => '', listen_count => 100 - $_ } }
+                  1 .. ($o{albums} || 8);
+        my $called = 0;
+        my $cb = sub { $called++ };
+        my $weak = $cb;
+        Scalar::Util::weaken($weak);
+        G::_buildAlbumsData('player', 'this_month', $cb, 1);
+        undef $cb;   # from here only the code under test holds it
+        return (\$weak, \$called);
+    };
+    {
+        my ($weak, $called) = $gate->(albums => 8, cached => 8);
+        ok($$called == 1, 'precondition: an all-cached gate finished inside its own pump');
+        ok(!defined $$weak, 'a SYNCHRONOUS gate: nothing holds its callback');
+    }
+    {
+        my ($weak, $called) = $gate->(albums => 8);
+        ok(defined $$weak, 'control: a PENDING gate holds its callback');
+        while (my $a = shift @G::inflight) { $a->() }
+        ok($$called == 1, 'precondition: the answered gate called back');
+        ok(!defined $$weak, 'an ANSWERED gate: nothing holds its callback');
+    }
+    {
+        my ($weak, $called) = $gate->(albums => 20);
+        my @late = @G::inflight;
+        @G::inflight = ();
+        $fire->();
+        ok($$called == 1, 'precondition: the watchdog finished the gate');
+        # SCALAR on purpose: a failing eval {} in LIST context is an EMPTY LIST, which
+        # shifts the label into the condition slot and passes (seen on this very line).
+        my $lived = eval { $_->() for @late; 1 } ? 1 : 0;
+        my $err = $@;
+        ok($lived, 'a LATE answer after the gate watchdog is a no-op, not a crash'
+           . ($lived ? '' : " — died: $err"));
+        ok(!@G::inflight, 'and it launches nothing more');
+        @late = ();
+        ok(!defined $$weak, 'a WATCHDOG-cut gate: nothing holds its callback');
+    }
+}
+
 print "\n$pass passed, $fail failed\n";
 print "  FAILED: $_\n" for @failed;
 exit($fail ? 1 : 0);

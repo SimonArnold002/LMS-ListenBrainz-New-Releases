@@ -85,6 +85,9 @@ sub run {
         return if $done;
         $done = 1;
         Slim::Utils::Timers::killSpecific($timer) if $timer;
+        # The timer's sub IS this closure, which captures $timer: drop our copy, or
+        # killSpecific leaves the watcher and every probe row alive.
+        undef $timer;
 
         # A QUEUED PROBE THE DEADLINE CAUGHT UNSENT DID NOT TIME OUT — it never had a
         # turn, because the request ahead of it was slow. Its pre-filled "fail / timed
