@@ -1019,6 +1019,10 @@ section("6. a service's timeout timer is freed once it settles or fires (code re
         @G::inflight = ();
         $fire->();
         ok($$called == 1, 'precondition: the watchdog finished the gate');
+        # Every pending answer's callback holds $watchdog, so a gate that drops it only at the
+        # completion site kept the FIRED watcher (and through its sub, the gate) until the last
+        # late answer landed. $finish now stops it on every ending (code review 2026-10-23).
+        is($alive->(), 0, 'a WATCHDOG-cut gate lets go of its watchdog while late answers are still pending');
         # Spotify refusing by the time the late answers land: the paced branch armed a
         # fresh gap wakeup for a gate that had already ended (code review 2026-10-23).
         $G::BACKING_OFF = 1;
@@ -1030,8 +1034,6 @@ section("6. a service's timeout timer is freed once it settles or fires (code re
            . ($lived ? '' : " — died: $err"));
         ok(!@G::inflight, 'and it launches nothing more');
         @late = ();
-        # Counted once the late callbacks are gone: until then they hold the fired
-        # watchdog through $watchdog, which is not a leak (dropping them frees it).
         is($alive->(), 0, 'and it leaves no gap wakeup armed for the finished gate');
         ok(!defined $$weak, 'a WATCHDOG-cut gate: nothing holds its callback');
     }

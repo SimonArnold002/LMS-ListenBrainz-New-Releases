@@ -2821,8 +2821,15 @@ sub _buildAlbumsData {
                         my $holding = 0;   # a paced wakeup is pending — see the track pump
                         my $gapTimer;
                         my $pump;   # declared here so $finish can let go of it (see _resolveTracks)
+                        # Declared here so $finish stops it on EVERY ending, the watchdog's own
+                        # included: a late answer's callback holds $watchdog, and our copy kept
+                        # the fired watcher (and through its sub, this whole gate) until the
+                        # last late answer landed (code review 2026-10-23; _resolveTracks' shape).
+                        my $watchdog;
                         my $finish = sub {
                             return if $finished; $finished = 1;
+                            Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+                            undef $watchdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
                             undef $pump;   # the pump calls itself through this variable (see _resolveTracks)
                             # A pending paced wakeup outlives the pass it belonged to unless
                             # this runs — the watchdog finishes ahead of it by construction.
@@ -2855,7 +2862,7 @@ sub _buildAlbumsData {
                         # stale-by-an-hour trending list costs nobody anything, and pushing
                         # 60 more searches into a closed quota locks the user out of their
                         # own Spotify. The 30s window means the common case never gets here.
-                        my $watchdog = Slim::Utils::Timers::setTimer(undef, time() + PLAYLIST_TIMEOUT, sub { $timedOut = 1; $finish->() });
+                        $watchdog = Slim::Utils::Timers::setTimer(undef, time() + PLAYLIST_TIMEOUT, sub { $timedOut = 1; $finish->() });
                         $pump = sub {
                             return if $finished || $pumping;
                             $pumping = 1;
@@ -2885,9 +2892,7 @@ sub _buildAlbumsData {
                                     else    { $slots[$i] = 0; }
                                     $active--; $completed++;
                                     if ($completed >= $total || ($kept >= TRENDING_MAX && $active == 0)) {
-                                        Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
-                                        undef $watchdog;   # drop our copy of the watcher (see _findPlayable)
-                                        $finish->();
+                                        $finish->();   # stops the watchdog itself
                                     }
                                     elsif ($kept < TRENDING_MAX) {
                                         # THE SAME THREE-WAY THE TRACK PUMP USES, and it is the
@@ -9427,7 +9432,7 @@ sub _searchBandcampOnly {
         return if $done;   # watchdog (or a match) already finished us — don't start another search
         my $q = shift @queries;
         unless (defined $q) { $finish->([]); return; }   # queries exhausted → no match
-        my $queryEnc = _spellQuery($q, 'bytes');   # Bandcamp wants octets
+        my $queryEnc = _spellQuery($q, $bc->{query_enc});   # Bandcamp's table row says octets
         $log->info("manual bandcamp: trying '$q'");
         eval {
             $bc->{run}->($client, $queryEnc, $artistNorm, $albumNorm, 'Bandcamp', sub {

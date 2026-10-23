@@ -730,11 +730,23 @@ section('5. the wiring — the halves a driven resolver cannot see');
     # times). Section 4b drives the album path; these two are not driven, so pin the call.
     my $ft = grabB('_findPlayableTrack');
     my $bc = grabB('_searchBandcampOnly');
-    ok('the album, track and Bandcamp searches all spell through _spellQuery, none inline',
+    ok('the album, track and Bandcamp searches all spell through _spellQuery, by their adapter\'s query_enc',
        $fp =~ /_spellQuery\(\$_, \$a->\{query_enc\}\)/
        && $ft =~ /_spellQuery\(\$qRaw, \$a->\{query_enc\}\)/
-       && $bc =~ /_spellQuery\(\$q, 'bytes'\)/
-       && !grep { /utf8::(?:en|de)code\(\$q/ } $fp, $ft, $bc);
+       && $bc =~ /_spellQuery\(\$q, \$bc->\{query_enc\}\)/);
+    # "None inline" means ANY utf8 en/decode in these three bodies, whatever the variable is
+    # called (code review 2026-10-23: the check used to see only `$q...`, so the old `$spell`
+    # closure on `$s` passed). The one legitimate call is the track path encoding its cache
+    # key for md5, which is not a query spelling.
+    my @inline;
+    for my $site (['_findPlayable', $fp], ['_findPlayableTrack', $ft], ['_searchBandcampOnly', $bc]) {
+        my ($name, $body) = @$site;
+        for my $var ($body =~ /utf8::(?:en|de)code\(\s*(\$\w+)/g) {
+            push @inline, "$name $var" unless $name eq '_findPlayableTrack' && $var eq '$key';
+        }
+    }
+    ok('...and none of them spells a string inline' . (@inline ? ' — found: ' . join(', ', @inline) : ''),
+       !@inline);
     my @calls = $BSRC =~ /(_findPlayable\(\$client, sub \{.*?\n\s*\}, [^;]*;)/sg;
     is('three _findPlayable call sites', scalar(@calls), 3);
     is('...and every one passes the artist MBID', scalar(grep { /artist_mbid/ } @calls), 3);
