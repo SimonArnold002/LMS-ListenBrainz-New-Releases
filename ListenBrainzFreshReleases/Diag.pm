@@ -268,15 +268,13 @@ sub _targets {
     # it still proves reachability. That second case is what keeps this row
     # meaningful after the token-free work lands.
     if (length $token) {
-        (my $safe = $token) =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X",ord($1))/ge;
         push @t, {
             key  => 'listenbrainz',
             name => 'ListenBrainz',
-            url  => API_PKG->baseUrl . '/1/validate-token?token=' . $safe,
-            # REDACTED — the raw URL above carries the token and must never
-            # leave this sub.
-            display => API_PKG->baseUrl . '/1/validate-token?token=***',
-            headers => $json,
+            # The token is a header, not a URL parameter: LMS core logs a failed
+            # request's URI, and the URL is also shown in the report.
+            url  => API_PKG->baseUrl . '/1/validate-token',
+            headers => { %$json, Authorization => "Token $token" },
             check   => sub {
                 my ($content) = @_;
                 my $d = eval { from_json($content) };

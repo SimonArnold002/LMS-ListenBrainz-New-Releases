@@ -98,10 +98,12 @@ BEGIN {
     package Slim::Networking::SimpleAsyncHTTP;
     our @ROUTES;
     our @REQUESTS;
+    our @HEADERS;
     sub new { my ($c, $okcb, $errcb) = @_; bless { ok => $okcb, err => $errcb }, $c }
     sub get {
-        my ($self, $url) = @_;
+        my ($self, $url, @hdr) = @_;
         push @REQUESTS, $url;
+        push @HEADERS, join("\n", map { defined $_ ? $_ : '' } @hdr);
         for my $r (@ROUTES) {
             next unless $url =~ $r->{match};
             my $resp = bless {
@@ -197,6 +199,7 @@ our ($ROWS, $CTX, $CALLS);
 sub runDiag {
     Slim::Utils::Timers::reset();
     @Slim::Networking::SimpleAsyncHTTP::REQUESTS = ();
+    @Slim::Networking::SimpleAsyncHTTP::HEADERS  = ();
     @Slim::Networking::SimpleAsyncHTTP::BODIES   = ();
 
     ($ROWS, $CTX, $CALLS) = (undef, undef, 0);
@@ -393,8 +396,10 @@ print "\n5. A report must be safe to paste\n";
     ok(scalar($ctx->{token} =~ /^set \(\d+ chars\)$/), 'token reported as presence + length only');
 
     # The credential must still reach the wire, or the check is testing nothing.
-    ok(scalar(grep { index($_, $tok) >= 0 } @Slim::Networking::SimpleAsyncHTTP::REQUESTS),
-       'the real token IS sent to ListenBrainz');
+    ok(scalar(grep { index($_, "Authorization\nToken $tok") >= 0 } @Slim::Networking::SimpleAsyncHTTP::HEADERS),
+       'the real token IS sent to ListenBrainz, in the Authorization header');
+    ok(index(join('|', @Slim::Networking::SimpleAsyncHTTP::REQUESTS), $tok) < 0,
+       'the token is in NO request URL (LMS logs a failed request URI)');
 
     # The Last.fm key must never be in a URL — LMS core logs a failed request's URI
     # at WARN — but it must still be SENT, or this is testing nothing.

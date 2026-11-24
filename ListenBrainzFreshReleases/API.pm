@@ -3496,8 +3496,15 @@ use constant MB_BACKOFF_MAX   => 30;
 my $mbBusyUntil = 0;
 my $mbDelay     = 0;
 
+# ONE CLOCK, Time::HiRes (2026-11-24, Simon: "we need to fix the mb issue"). The
+# deadline was built from whole-second core time() while _mbPump and
+# _mbQueueWait compare it against Time::HiRes::time() and hand it to setTimer, so
+# a back-off ended up to a second early (Discography ledger A2 `is NOT a finding —
+# no writer`, 2026-09-20). That entry's premise ("LBF never earns a 503") has not
+# held since MusicBrainz's global limiter began refusing ~1 request in 4 (ledger
+# A2 `A SHED OR A SHORT GLOBAL REFUSAL IS RETRIED, NOT FAILED`).
 sub _mbWait {
-    my $now = time();
+    my $now = Time::HiRes::time();
     return $mbBusyUntil > $now ? $mbBusyUntil - $now : 0;
 }
 
@@ -3515,13 +3522,92 @@ sub _mbIsRateLimited {
 sub _mbNoteLimit {
     $mbDelay = $mbDelay ? $mbDelay * 2 : MB_BACKOFF_START;
     $mbDelay = MB_BACKOFF_MAX if $mbDelay > MB_BACKOFF_MAX;
-    my $until = time() + $mbDelay;
+    my $until = Time::HiRes::time() + $mbDelay;
     $mbBusyUntil = $until if $until > $mbBusyUntil;   # only ever outward
     $log->warn("MusicBrainz rate limit — backing off ${mbDelay}s");
     return $mbDelay;
 }
 
 sub _mbNoteOk { $mbDelay = 0; return }
+
+# ---------------------------------------------------------------------------
+# A SHED, AND MUSICBRAINZ'S GLOBAL LIMITER ASKING FOR A SHORT WAIT, ARE RETRIED,
+# NOT BACKED OFF (2026-11-24, Simon: LBF follows Discography; its API.pm
+# `_netIsShed` / `_netIsGlobalRetry` / `_netRetryAfter`, its ledger A3 `MUSICBRAINZ
+# DOES NOT BLOCK US; ITS GLOBAL REFUSAL NOW SAYS RETRY-AFTER 1`).
+#
+# WHAT CHANGED AT MUSICBRAINZ. Since about 2026-10-31 it refuses about one request
+# in four from ANYONE, at one a second or one every three seconds alike, with
+#
+#   503   X-RateLimit-Who: global   X-RateLimit-Zone: global   Retry-After: 1
+#   (no Limit / Remaining headers; x-mb-rate-limiter: lua)
+#
+# Re-measured from the Mac 2026-11-24: 3 of 16 artist lookups at 1.5 s refused so,
+# every 200 between them showing the global `Remaining` swing 314 -> 1765 of 1900
+# within seconds: everyone's traffic, not ours. Every refusal retried after its
+# Retry-After answered (Discography, 6 of 6). Before this, _mbSend took every 503
+# for a limit of OURS: the request FAILED (a release page with no tracklist, the
+# connection check reading "HTTP 503") and _mbNoteLimit stopped every MusicBrainz
+# request 5 s, doubling to 30.
+#
+# A SHED is the other 503 that is not ours (measured 2026-09-20, memory
+# musicbrainz-rate-limit-queue): `X-RateLimit-Who: *-shed`, Retry-After 0, their
+# search cluster momentarily busy. Retried the same way, at a 0.5 s floor.
+#
+# THE RULE (the same as Discography's): a shed, or a global refusal naming a wait
+# of 0 to MB_GLOBAL_WAIT_MAX seconds, goes back to the FRONT of the queue and is
+# sent again after that wait and never before the queue's own slot (MB_GAP after
+# the request it repeats), up to MB_SHED_RETRIES times. Nothing else changes: a
+# longer wait, no wait named, a 429, a 503 without `global`/`shed` all fail the
+# request and move the back-off curve as before. A shed that exhausts its retries
+# fails the request but does NOT move the curve (it is their weather); a global
+# refusal that exhausts them does (four in a row is a refusal worth pausing for).
+#
+# THE HEADERS ARE THE ONLY SIGNAL IN LMS. LMS's Async::HTTP stops at the headers
+# on any status outside 2xx/3xx and never reads the body (9.1 `_http_read`:
+# `return $self->_http_error(...)` before the body), so the "currently busy" body
+# test is kept only as the redundant second signal Discography keeps, for a
+# transport that does read it.
+#
+# PASS EVERY ARGUMENT. The error callback gets ($asyncHttp, $error, $response):
+# the HTTP::Response carrying the code and the headers is the THIRD. Each sub
+# probes whichever argument can answer (eval'd, so an object that cannot answer
+# reads as "no"), which is why the contract is "pass everything", never "pass the
+# right one".
+use constant MB_SHED_RETRIES    => 3;
+use constant MB_SHED_WAIT       => 0.5;   # floor when a shed names Retry-After: 0
+use constant MB_GLOBAL_WAIT_MAX => 5;     # a global refusal asking for longer is a real refusal
+
+sub _mbIsShed {
+    for my $r (@_) {
+        next unless ref $r;
+        next unless (eval { $r->code } // 0) == 503;
+        return 1 if (eval { $r->header('X-RateLimit-Who') } // '') =~ /shed/i;
+        return 1 if (eval { $r->content } // '') =~ /currently busy/i;
+    }
+    return 0;
+}
+
+sub _mbIsGlobalRetry {
+    for my $r (@_) {
+        next unless ref $r;
+        next unless (eval { $r->code } // 0) == 503;
+        next unless (eval { $r->header('X-RateLimit-Who') } // '') =~ /^\s*global\s*$/i;
+        my $ra = eval { $r->header('Retry-After') };
+        return 1 if defined $ra && $ra =~ /^\s*(\d+(?:\.\d+)?)\s*$/ && $1 <= MB_GLOBAL_WAIT_MAX;
+    }
+    return 0;
+}
+
+# Retry-After in seconds when the server names one as a number, else 0.
+sub _mbRetryAfter {
+    for my $r (@_) {
+        next unless ref $r;
+        my $ra = eval { $r->header('Retry-After') };
+        return $1 + 0 if defined $ra && $ra =~ /^\s*(\d+(?:\.\d+)?)\s*$/;
+    }
+    return 0;
+}
 
 # ---------------------------------------------------------------------------
 # THE ONE MUSICBRAINZ QUEUE. Every request to public musicbrainz.org goes through
@@ -3543,7 +3629,9 @@ sub _mbNoteOk { $mbDelay = 0; return }
 #   * the next one no sooner than MB_GAP after the previous one was SENT;
 #   * nothing goes out while the shared 503 backoff (_mbWait) is in force, and the
 #     queue itself notes a 503 (_mbNoteLimit) and a success (_mbNoteOk) — callers
-#     must not, or one refusal would double the curve twice.
+#     must not, or one refusal would double the curve twice;
+#   * a shed or a short global refusal is re-sent from the front, up to
+#     MB_SHED_RETRIES times, and the caller never sees it (_mbIsGlobalRetry).
 #
 # A MIRROR IS NOT QUEUED. The decision is made on the URL, not on _mbBase, because
 # the mirror paths deliberately retry a zero-result search against the PUBLIC host
@@ -3649,7 +3737,29 @@ sub _mbSend {
         },
         sub {
             my $already = $settled;
-            _mbNoteLimit() if $public && _mbIsRateLimited($_[0], $_[1]);
+            # A SHED OR A SHORT GLOBAL REFUSAL IS RETRIED, NOT REPORTED (see
+            # _mbIsGlobalRetry). Bounded: after MB_SHED_RETRIES it falls through and
+            # is reported like any other error. Not once the watchdog has answered
+            # the caller ($already).
+            my $shed   = $public && _mbIsShed(@_);
+            my $global = $public && !$shed && _mbIsGlobalRetry(@_);
+            if (!$already && ($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {
+                # A global refusal waits what it names (0 = only the queue's own slot:
+                # $mbNextAt, this request's send + MB_GAP, already holds the retry a
+                # full gap after the request it repeats); a shed at least MB_SHED_WAIT.
+                my $wait = $global ? _mbRetryAfter(@_) : (_mbRetryAfter(@_) || MB_SHED_WAIT);
+                my $at   = Time::HiRes::time() + $wait;
+                $mbNextAt = $at if $at > $mbNextAt;
+                # Back to the FRONT: this job already waited its turn, and its caller
+                # is stalled behind it.
+                unshift @mbQueue, $job;
+                $log->info('MusicBrainz ' . ($global ? "global limit (Retry-After: $wait)" : 'shed')
+                         . " on $job->{url} - retry $job->{tries}/" . MB_SHED_RETRIES);
+                $release->();        # frees the slot and pumps; the job is queued
+                return;
+            }
+            # An exhausted shed is their weather: it fails the request, the curve stays.
+            _mbNoteLimit() if $public && !$shed && _mbIsRateLimited($_[0], $_[1]);
             $release->();
             $job->{err}->(@_) unless $already;
         },
@@ -4142,8 +4252,9 @@ sub getTopRecordingsForArtist {
 sub validateToken {
     my ($class, $token, $onDone, $onError) = @_;
 
-    (my $safe = $token) =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X",ord($1))/ge;
-    my $url = BASE_URL . '/1/validate-token?token=' . $safe;
+    # The token rides in the Authorization header, never the URL: LMS core logs a
+    # failed request's URI, so a query-string token would land in server.log.
+    my $url = BASE_URL . '/1/validate-token';
 
     my $http = Slim::Networking::SimpleAsyncHTTP->new(
         sub {
@@ -4156,7 +4267,7 @@ sub validateToken {
         { timeout => 10 }
     );
 
-    $http->get($url, 'Accept' => 'application/json');
+    $http->get($url, 'Accept' => 'application/json', 'Authorization' => "Token $token");
 }
 
 # ---------------------------------------------------------------------------

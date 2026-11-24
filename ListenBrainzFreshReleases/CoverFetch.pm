@@ -32,9 +32,30 @@ package Plugins::ListenBrainzFreshReleases::CoverFetch;
 #
 # BOUNDED: every download has a timeout and a watchdog; one retry RETRY_GAP later
 # (an archive.org datanode answers a passing 500, and the same cover then loads
-# from another), none for a 404 (the archive has no such cover); then every waiting
-# request gets the proxy's placeholder, which it sends with no-cache, so the cover
-# is asked again next time it is drawn. No request is ever left waiting.
+# from another), none for a 404; then every waiting request gets the proxy's
+# placeholder, which it sends with no-cache, so the cover is asked again next time
+# it is drawn (LMS keeps no failure: Slim::Web::ImageProxy::_artworkError stores
+# nothing). No request is ever left waiting.
+#
+# NO THUMBNAIL: THE ORIGINAL, CUT TO SOURCE_SIZE BY LMS (2026-11-24, Simon: "fall
+# back to original and resize in LMS if need be"). A 404 for front-500 now asks for
+# the cover's ORIGINAL (`/front`, no size) before giving up. archive.org makes the
+# sized copies some time after an upload, and since about 2026-11-11 08:00 UTC it
+# has made none: every cover uploaded since 404s at 250, 500 and 1200 while the
+# original answers 200 (ledger notes `THE ARCHIVE HAS NO THUMBNAILS FOR COVERS
+# UPLOADED SINCE 2026-11-11`; this week's feed, 10 of 12). The original (2.0 MB
+# mean, 6.3 MB the largest of 12; 1400-3000 px) is cut to SOURCE_SIZE by LMS's own
+# resizer, Slim::Utils::ImageResizer: its gdresized daemon when the server runs one
+# (the rig does), else in this process. Measured on the rig: 92 ms of CPU for a
+# 3000 px original, 53 ms for 1400 px; LMS's longest reply while its own proxy did
+# the same, 49-115 ms (idle 26 ms). It MUST be cut here, not handed over whole: the
+# proxy returns an unsized request's file UNTOUCHED (GDResizer::resize, "no
+# width/height ... return original image"), and Material asks a plugin row for the
+# unsized cover, so every tile would download the original. Cut once, the file is
+# the same SOURCE_SIZE cover the thumbnail would have been and everything after it
+# is unchanged. The resizer's copy is written under a key of our own in the
+# proxy's cache and removed as soon as it is read. A 404 for the ORIGINAL is the
+# archive having no cover: the placeholder at once, no retry.
 #
 # NOT PORTED from Discography, deliberately: its queue, page order and 05:00 run
 # (LBF's own warm in Browse.pm decides what is fetched and when), its Discogs step,
@@ -71,6 +92,13 @@ use constant ACCEPT_TYPES  => 'image/jpeg,image/png;q=0.9';
 use constant FILE_DIR => 'ListenBrainzFreshReleasesCovers';
 use constant FILE_TTL => 120;
 
+# An original being cut to SOURCE_SIZE: its key in the proxy's cache (the daemon
+# writes there for a key that starts `imageproxy`, gdresized.pl), and how long the
+# resizer may take before the waiters get the placeholder (the daemon falls back to
+# resizing in-process after its own socket timeout, so this is a last resort).
+use constant SHRINK_KEY      => 'imageproxy/lbf-cover-shrink/';
+use constant SHRINK_WATCHDOG => 60;
+
 # Downloads in flight: source url => { src, waiters => [ $cb, ... ], attempts }.
 my %fetching;
 
@@ -97,6 +125,15 @@ sub _reset { %fetching = (); return }
 sub sourceUrl {
     my ($url) = @_;
     (my $u = $url // '') =~ s{/front-\d+(\.\w+)?$}{'/front-' . SOURCE_SIZE . ($1 // '')}e;
+    return $u;
+}
+
+# The same cover's ORIGINAL: `/front-<n>[.ext]` -> `/front` (the archive redirects
+# it to the uploaded file, whatever its type). Anything else is returned as it is,
+# which the caller reads as "no original to ask for".
+sub originalUrl {
+    my ($url) = @_;
+    (my $u = $url // '') =~ s{/front-\d+(?:\.\w+)?$}{/front};
     return $u;
 }
 
@@ -153,6 +190,7 @@ sub _download {
     my ($job) = @_;
     $job->{attempts}++;
     my $src = $job->{src};
+    my $get = $job->{fetch} // $src;     # the original, once the thumbnail 404'd
     my ($ended, $watch) = (0);
     my $end = sub {
         my ($ref, $why) = @_;
@@ -163,10 +201,20 @@ sub _download {
         # of it here, on every exit (the 0.9.95 self-capture class). EV keeps a
         # watcher alive through its own callback, so the watchdog path is safe too.
         undef $watch;
-        return _landed($job, $ref) if $ref;
+        return ($job->{orig} ? _fromOriginal($job, $ref) : _landed($job, $ref)) if $ref;
         $why //= 'failed';
+        # The thumbnail 404'd: the original, at once and with its own retry.
+        if ($why =~ /\b404\b/ && !$job->{orig}) {
+            my $o = originalUrl($src);
+            if ($o ne $src) {
+                @$job{qw(orig fetch attempts)} = (1, $o, 0);
+                _dbg("cover $src: no thumbnail ($why); asking for the original");
+                _download($job);
+                return;
+            }
+        }
         if ($job->{attempts} < 2 && $why !~ /\b404\b/) {
-            _dbg("cover $src: $why; once more");
+            _dbg("cover $get: $why; once more");
             _later(RETRY_GAP, sub { _download($job) });
             return;
         }
@@ -190,7 +238,7 @@ sub _download {
             },
             sub { my (undef, $error) = @_; $end->(undef, $error // 'failed') },
             { timeout => FETCH_TIMEOUT, options => { SSL_version => TLS_VERSION } },
-        )->get($src, 'Accept' => ACCEPT_TYPES);
+        )->get($get, 'Accept' => ACCEPT_TYPES);
         1;
     } or $end->(undef, "could not ask: $@");
     return;
@@ -210,6 +258,59 @@ sub _landed {
     }
     _answer($job, $file);
     _later(FILE_TTL, sub { unlink $path });
+    return;
+}
+
+# The original landed: kept as <md5>.orig.jpg only while LMS cuts it to
+# SOURCE_SIZE, then deleted whatever happens; the cut cover lands as a thumbnail
+# would have. Requests arriving meanwhile join the waiters ($fetching still holds
+# the job).
+sub _fromOriginal {
+    my ($job, $ref) = @_;
+    my $src  = $job->{src};
+    my $orig = _saveFile($src, $ref, 'orig');
+    unless ($orig) {
+        $log->warn("could not keep a cover in the cache folder: $src");
+        _answer($job, '');
+        return;
+    }
+    _shrink($orig, sub {
+        my ($small, $why) = @_;
+        unlink $orig;
+        return _landed($job, $small) if $small;
+        _dbg("cover $src: the original could not be resized: " . ($why // 'failed'));
+        _answer($job, '');
+    });
+    return;
+}
+
+# $path cut to SOURCE_SIZE (fitted, `_m`, JPEG) by LMS's resizer; $done->(\$jpeg) or
+# $done->(undef, $why), exactly once. The resizer answers in one of two ways: the
+# data itself (in this process), or nothing, having written it into the cache it
+# was handed under $key (the daemon). Either way the key is removed once read.
+sub _shrink {
+    my ($path, $done) = @_;
+    my $key   = SHRINK_KEY . _fileName($path);
+    my $cache = eval { require Slim::Web::ImageProxy; Slim::Web::ImageProxy::Cache->new() };
+    my $called = 0;
+    my $finish = sub {
+        my ($body) = @_;
+        return if $called++;
+        unless (ref $body eq 'SCALAR' && length $$body) {
+            my $c = $cache ? eval { $cache->get($key) } : undef;
+            $body = ref $c eq 'HASH' ? $c->{data_ref} : undef;
+        }
+        eval { $cache->remove($key); 1 } if $cache;
+        return $done->($body) if ref $body eq 'SCALAR' && length $$body;
+        return $done->(undef, 'resize failed');
+    };
+    _later(SHRINK_WATCHDOG, sub { $finish->() });
+    eval {
+        require Slim::Utils::ImageResizer;
+        Slim::Utils::ImageResizer->resize($path, $key, SOURCE_SIZE . 'x' . SOURCE_SIZE . '_m.jpg',
+                                          sub { $finish->($_[0]) }, $cache);
+        1;
+    } or $finish->();
     return;
 }
 
@@ -246,11 +347,14 @@ sub _fileName {
     return md5_hex($o) . '.jpg';
 }
 
-# Written whole, then renamed, so the resizer never reads half a cover.
+# Written whole, then renamed, so the resizer never reads half a cover. $tag names
+# a second file for the same cover (`orig`: <md5>.orig.jpg).
 sub _saveFile {
-    my ($src, $ref) = @_;
+    my ($src, $ref, $tag) = @_;
     my $dir = _dir(1) or return undef;
-    my $path = File::Spec->catfile($dir, _fileName($src));
+    my $name = _fileName($src);
+    $name =~ s/\.jpg$/.$tag.jpg/ if $tag;
+    my $path = File::Spec->catfile($dir, $name);
     my $part = "$path.part";
     open(my $fh, '>:raw', $part) or return undef;
     my $ok = print {$fh} $$ref;
@@ -276,7 +380,7 @@ sub _fileUrl {
 sub _clearFiles {
     my $dir = _dir() or return;
     opendir(my $dh, $dir) or return;
-    unlink map { File::Spec->catfile($dir, $_) } grep { /^[0-9a-f]{32}\.jpg(?:\.part)?$/ } readdir $dh;
+    unlink map { File::Spec->catfile($dir, $_) } grep { /^[0-9a-f]{32}(?:\.orig)?\.jpg(?:\.part)?$/ } readdir $dh;
     closedir $dh;
     return;
 }

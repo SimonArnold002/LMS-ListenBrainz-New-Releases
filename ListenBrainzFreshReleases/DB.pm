@@ -918,7 +918,10 @@ use constant KEY_VERSIONS => {
     'lbf:imgwarm:'           => 3,   # RETIRED 1.0.18: nothing writes v3; the bump makes
                                      # retirePrefixes reclaim every old marker row. The warm
                                      # asks the image proxy's own cache now (Browse::_coverProxyWarm).
-    'lbf:imgmiss:'           => 1,   # a cover fetch that left no rendition; held COVER_MISS_TTL
+    'lbf:imgmiss:'           => 2,   # a cover fetch that left no rendition; held COVER_MISS_TTL.
+                                     # 2 (1.0.49): every v1 hold is a thumbnail 404 from before
+                                     # CoverFetch fell back to the original, so it would hide a
+                                     # cover the new code can now cut for up to a day.
     'lbf:lastlisten:'        => 1,
     'lbf:warmlast:'          => 1,   # the last scheduled warm's stage table (Plugin::_saveLastWarm), survives the 06:30 backup restart
     'lbf:lbtracks:'          => 1,   # ListenBrainz tracklist per release GROUP (API::getTracklist)
