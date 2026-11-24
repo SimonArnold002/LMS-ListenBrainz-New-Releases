@@ -420,9 +420,33 @@ section '4c. MUSICBRAINZ: A SHED OR A SHORT GLOBAL REFUSAL IS RETRIED, NOT FAILE
     is(Q::_mbWait(), 0, '...but does NOT start the back-off (their weather, not our limit)');
     is($Q::mbDelay, 0, '...nor move the curve');
 
+    # MB_SHED_WAIT is a FLOOR, not only the default for 0 (code review 2026-11-24).
+    my $shedRA = sub { (code => 503, headers => { %{ $SHED{headers} }, 'Retry-After' => $_[0] }) };
+    reset_all(); @err = ();
+    Q::_mbGet("${PUB}s", sub {}, sub { push @err, 's' });
+    advance(101);
+    $HTTP[0]->refuse($shedRA->('0.25'));
+    advance(101 + Q::MB_SHED_WAIT() - 0.05);
+    is(scalar @HTTP, 1, 'a shed naming Retry-After: 0.25 still waits MB_SHED_WAIT');
+    advance(101 + Q::MB_SHED_WAIT());
+    is(scalar @HTTP, 2, '...and is then re-sent');
+    # A shed naming a longer wait inside the ceiling waits all of it.
+    reset_all(); @err = ();
+    Q::_mbGet("${PUB}s", sub {}, sub { push @err, 's' });
+    advance(101);
+    $HTTP[0]->refuse($shedRA->(Q::MB_GLOBAL_WAIT_MAX()));
+    advance(101 + Q::MB_GLOBAL_WAIT_MAX() - 0.05);
+    is(scalar @HTTP, 1, 'a shed naming exactly MB_GLOBAL_WAIT_MAX waits it in full');
+    advance(101 + Q::MB_GLOBAL_WAIT_MAX());
+    ok(@HTTP == 2 && !@err, '...then is retried, the caller untold (the ceiling is inclusive)');
+
     # (e) Everything else is exactly as before: fails at once and backs off.
     for my $case (
         [ 'a global refusal asking for more than MB_GLOBAL_WAIT_MAX', $GLOBAL->(Q::MB_GLOBAL_WAIT_MAX() + 1) ],
+        # THE SHED CEILING (code review 2026-11-24): uncapped, a shed naming 300 s
+        # would hold the whole queue three times 300 s.
+        [ 'a shed asking for more than MB_GLOBAL_WAIT_MAX', $shedRA->(Q::MB_GLOBAL_WAIT_MAX() + 1) ],
+        [ 'a shed asking for 300 s',              $shedRA->(300) ],
         [ 'a global refusal naming no wait',      $GLOBAL->(undef) ],
         [ 'a global refusal naming a date',       $GLOBAL->('Wed, 25 Nov 2026 10:00:00 GMT') ],
         [ 'a refusal naming an address',          code => 503, headers => { 'X-RateLimit-Who' => '203.0.113.9', 'Retry-After' => 1 } ],

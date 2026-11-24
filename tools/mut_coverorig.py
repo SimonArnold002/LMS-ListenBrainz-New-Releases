@@ -21,7 +21,8 @@ SUITE_S = 60
 BRANCH = "if ($why =~ /\\b404\\b/ && !$job->{orig}) {"
 SWITCH = "@$job{qw(orig fetch attempts)} = (1, $o, 0);"
 LAND = "return ($job->{orig} ? _fromOriginal($job, $ref) : _landed($job, $ref)) if $ref;"
-SPEC = "SOURCE_SIZE . 'x' . SOURCE_SIZE . '_m.jpg'"
+SPEC = "SOURCE_SIZE . 'x' . SOURCE_SIZE . '_o.jpg'"
+RETRY = "if ($job->{attempts} < 2 && $why !~ /\\b404\\b/ && !($job->{orig} && $why =~ /^not an image/)) {"
 READBACK = ("        unless (ref $body eq 'SCALAR' && length $$body) {\n"
             "            my $c = $cache ? eval { $cache->get($key) } : undef;\n"
             "            $body = ref $c eq 'HASH' ? $c->{data_ref} : undef;\n"
@@ -43,6 +44,13 @@ BUGS = [
      [(LAND, "return _landed($job, $ref) if $ref;")]),
     ("the resize asked with no size (an unsized cut = the original)",
      [(SPEC, "'.jpg'")]),
+    # Code review 2026-11-24.
+    ("the shrink FITTED (_m): a non-square original padded to the square in black",
+     [(SPEC, "SOURCE_SIZE . 'x' . SOURCE_SIZE . '_m.jpg'")]),
+    ("a non-image original (a PDF) downloaded a second time",
+     [(RETRY, "if ($job->{attempts} < 2 && $why !~ /\\b404\\b/) {")]),
+    ("no non-image is retried, the thumbnail's included",
+     [(RETRY, "if ($job->{attempts} < 2 && $why !~ /\\b404\\b/ && $why !~ /^not an image/) {")]),
     ("the resizer's key does not start imageproxy (the daemon writes the wrong cache)",
      [("use constant SHRINK_KEY      => 'imageproxy/lbf-cover-shrink/';",
        "use constant SHRINK_KEY      => 'lbf-cover-shrink/';")]),

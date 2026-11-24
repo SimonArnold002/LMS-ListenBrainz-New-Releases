@@ -3552,14 +3552,19 @@ sub _mbNoteOk { $mbDelay = 0; return }
 #
 # A SHED is the other 503 that is not ours (measured 2026-09-20, memory
 # musicbrainz-rate-limit-queue): `X-RateLimit-Who: *-shed`, Retry-After 0, their
-# search cluster momentarily busy. Retried the same way, at a 0.5 s floor.
+# search cluster momentarily busy. Retried the same way, never under MB_SHED_WAIT.
 #
-# THE RULE (the same as Discography's): a shed, or a global refusal naming a wait
-# of 0 to MB_GLOBAL_WAIT_MAX seconds, goes back to the FRONT of the queue and is
-# sent again after that wait and never before the queue's own slot (MB_GAP after
-# the request it repeats), up to MB_SHED_RETRIES times. Nothing else changes: a
-# longer wait, no wait named, a 429, a 503 without `global`/`shed` all fail the
-# request and move the back-off curve as before. A shed that exhausts its retries
+# THE RULE (the same as Discography's): a shed or a global refusal naming a wait
+# of 0 to MB_GLOBAL_WAIT_MAX seconds (a shed naming none counts as 0) goes back to
+# the FRONT of the queue and is sent again after that wait and never before the
+# queue's own slot (MB_GAP after the request it repeats), up to MB_SHED_RETRIES
+# times. Nothing else changes: a longer wait of EITHER kind, a global refusal
+# naming no wait, a 429, a 503 without `global`/`shed` all fail the request and
+# move the back-off curve as before. THE CEILING IS FOR SHEDS TOO (1.0.50, code
+# review 2026-11-24): every retry moves the whole queue's $mbNextAt, so an
+# uncapped shed naming 300 s would have held every MusicBrainz request three times
+# 300 s, where _mbNoteLimit never holds it past MB_BACKOFF_MAX (30 s). Every shed
+# measured names 0. A shed that exhausts its retries
 # fails the request but does NOT move the curve (it is their weather); a global
 # refusal that exhausts them does (four in a row is a refusal worth pausing for).
 #
@@ -3575,8 +3580,8 @@ sub _mbNoteOk { $mbDelay = 0; return }
 # reads as "no"), which is why the contract is "pass everything", never "pass the
 # right one".
 use constant MB_SHED_RETRIES    => 3;
-use constant MB_SHED_WAIT       => 0.5;   # floor when a shed names Retry-After: 0
-use constant MB_GLOBAL_WAIT_MAX => 5;     # a global refusal asking for longer is a real refusal
+use constant MB_SHED_WAIT       => 0.5;   # a shed's floor (it names 0, or less than this)
+use constant MB_GLOBAL_WAIT_MAX => 5;     # a refusal, global OR shed, asking for longer is a real refusal
 
 sub _mbIsShed {
     for my $r (@_) {
@@ -3740,14 +3745,17 @@ sub _mbSend {
             # A SHED OR A SHORT GLOBAL REFUSAL IS RETRIED, NOT REPORTED (see
             # _mbIsGlobalRetry). Bounded: after MB_SHED_RETRIES it falls through and
             # is reported like any other error. Not once the watchdog has answered
-            # the caller ($already).
-            my $shed   = $public && _mbIsShed(@_);
+            # the caller ($already). A shed naming more than MB_GLOBAL_WAIT_MAX is
+            # not one: it fails and backs off below like any other refusal.
+            my $ra     = _mbRetryAfter(@_);
+            my $shed   = $public && _mbIsShed(@_) && $ra <= MB_GLOBAL_WAIT_MAX;
             my $global = $public && !$shed && _mbIsGlobalRetry(@_);
             if (!$already && ($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {
                 # A global refusal waits what it names (0 = only the queue's own slot:
                 # $mbNextAt, this request's send + MB_GAP, already holds the retry a
-                # full gap after the request it repeats); a shed at least MB_SHED_WAIT.
-                my $wait = $global ? _mbRetryAfter(@_) : (_mbRetryAfter(@_) || MB_SHED_WAIT);
+                # full gap after the request it repeats); a shed what it names, never
+                # under MB_SHED_WAIT.
+                my $wait = $global ? $ra : ($ra > MB_SHED_WAIT ? $ra : MB_SHED_WAIT);
                 my $at   = Time::HiRes::time() + $wait;
                 $mbNextAt = $at if $at > $mbNextAt;
                 # Back to the FRONT: this job already waited its turn, and its caller

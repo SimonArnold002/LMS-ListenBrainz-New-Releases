@@ -21,7 +21,8 @@ SUITE_S = 60
 TEST = "return 1 if defined $ra && $ra =~ /^\\s*(\\d+(?:\\.\\d+)?)\\s*$/ && $1 <= MB_GLOBAL_WAIT_MAX;"
 WHO = "next unless (eval { $r->header('X-RateLimit-Who') } // '') =~ /^\\s*global\\s*$/i;\n"
 BRANCH = "if (!$already && ($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {"
-WAIT = "my $wait = $global ? _mbRetryAfter(@_) : (_mbRetryAfter(@_) || MB_SHED_WAIT);"
+WAIT = "my $wait = $global ? $ra : ($ra > MB_SHED_WAIT ? $ra : MB_SHED_WAIT);"
+SHED = "my $shed   = $public && _mbIsShed(@_) && $ra <= MB_GLOBAL_WAIT_MAX;"
 LIMIT = "_mbNoteLimit() if $public && !$shed && _mbIsRateLimited($_[0], $_[1]);"
 
 BUGS = [
@@ -40,9 +41,16 @@ BUGS = [
     ("any limiter retried, an address included",
      [(WHO, "")]),
     ("the named wait ignored: retried at the next slot",
-     [(WAIT, "my $wait = $global ? 0 : (_mbRetryAfter(@_) || MB_SHED_WAIT);")]),
+     [(WAIT, "my $wait = $global ? 0 : ($ra > MB_SHED_WAIT ? $ra : MB_SHED_WAIT);")]),
     ("a shed's floor dropped: retried at Retry-After 0",
-     [(WAIT, "my $wait = _mbRetryAfter(@_);")]),
+     [(WAIT, "my $wait = $ra;")]),
+    # Code review 2026-11-24: the shed ceiling and a true floor.
+    ("a shed's floor only a default (Retry-After 0.25 waits 0.25)",
+     [(WAIT, "my $wait = $global ? $ra : ($ra || MB_SHED_WAIT);")]),
+    ("no ceiling on a shed: any wait retried, the whole queue held",
+     [(SHED, "my $shed   = $public && _mbIsShed(@_);")]),
+    ("the shed ceiling one short (MB_GLOBAL_WAIT_MAX itself refused)",
+     [(SHED, "my $shed   = $public && _mbIsShed(@_) && $ra < MB_GLOBAL_WAIT_MAX;")]),
     ("the retries unbounded",
      [(BRANCH, "if (!$already && ($shed || $global) && ++$job->{tries} <= 1000) {")]),
     ("retried after the watchdog already answered",

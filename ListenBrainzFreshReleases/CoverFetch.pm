@@ -52,8 +52,16 @@ package Plugins::ListenBrainzFreshReleases::CoverFetch;
 # proxy returns an unsized request's file UNTOUCHED (GDResizer::resize, "no
 # width/height ... return original image"), and Material asks a plugin row for the
 # unsized cover, so every tile would download the original. Cut once, the file is
-# the same SOURCE_SIZE cover the thumbnail would have been and everything after it
-# is unchanged. The resizer's copy is written under a key of our own in the
+# a SOURCE_SIZE cover as the thumbnail would have been and everything after it is
+# unchanged. CUT BY WIDTH (`_o`), NEVER FITTED (`_m`) (1.0.50, code review
+# 2026-11-24): `_m` resizes with Image::Scale's keep_aspect, which pads a
+# non-square original out to the full square in BLACK (its default bgcolor; the
+# `.jpg` keeps GDResizer's Bug 17140 PNG switch off), where the archive's own
+# front-500 is not padded (1280x720 -> 500x281, measured). 4 of 40 originals
+# uploaded since 2026-11-11 are not square (two 4:3 phone photos). `_o` keeps the
+# shape: 500 wide, a portrait one taller than 500. An original under 500 px is not
+# enlarged (except a portrait one, by LMS's own `_o` rule, to at most 500 tall).
+# The resizer's copy is written under a key of our own in the
 # proxy's cache and removed as soon as it is read. A 404 for the ORIGINAL is the
 # archive having no cover: the placeholder at once, no retry.
 #
@@ -213,7 +221,9 @@ sub _download {
                 return;
             }
         }
-        if ($job->{attempts} < 2 && $why !~ /\b404\b/) {
+        # An ORIGINAL that is not an image (a PDF upload) will not be one 2 s later:
+        # final, like a 404, never a second multi-MB download (code review 2026-11-24).
+        if ($job->{attempts} < 2 && $why !~ /\b404\b/ && !($job->{orig} && $why =~ /^not an image/)) {
             _dbg("cover $get: $why; once more");
             _later(RETRY_GAP, sub { _download($job) });
             return;
@@ -284,7 +294,8 @@ sub _fromOriginal {
     return;
 }
 
-# $path cut to SOURCE_SIZE (fitted, `_m`, JPEG) by LMS's resizer; $done->(\$jpeg) or
+# $path cut to SOURCE_SIZE wide (`_o`, the shape kept, never padded: see the header;
+# JPEG) by LMS's resizer; $done->(\$jpeg) or
 # $done->(undef, $why), exactly once. The resizer answers in one of two ways: the
 # data itself (in this process), or nothing, having written it into the cache it
 # was handed under $key (the daemon). Either way the key is removed once read.
@@ -307,7 +318,7 @@ sub _shrink {
     _later(SHRINK_WATCHDOG, sub { $finish->() });
     eval {
         require Slim::Utils::ImageResizer;
-        Slim::Utils::ImageResizer->resize($path, $key, SOURCE_SIZE . 'x' . SOURCE_SIZE . '_m.jpg',
+        Slim::Utils::ImageResizer->resize($path, $key, SOURCE_SIZE . 'x' . SOURCE_SIZE . '_o.jpg',
                                           sub { $finish->($_[0]) }, $cache);
         1;
     } or $finish->();

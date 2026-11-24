@@ -575,7 +575,9 @@ guard(sub {
     answer($REQS[1], body => 'ORIGINAL-6MB');
     is_count(scalar(@RESIZE), 1, "LMS's resizer is asked once");
     my $r = $RESIZE[0] // {};
-    ok(($r->{spec} // '') eq '500x500_m.jpg', 'for SOURCE_SIZE, fitted (_m), as JPEG');
+    # `_o` (width only), never `_m`/`_p`/`_F`: those resize with keep_aspect, which
+    # pads a non-square original to the square in black (code review 2026-11-24).
+    ok(($r->{spec} // '') eq '500x500_o.jpg', 'for SOURCE_SIZE wide (_o: the shape kept, never padded), as JPEG');
     ok(scalar(($r->{key} // '') =~ m{^imageproxy/}), 'under a key starting imageproxy (the daemon then writes the proxy cache)');
     ok(ref($r->{cache} // '') eq 'Slim::Web::ImageProxy::Cache', "the proxy's cache is handed over");
     ok(scalar(($r->{file} // '') =~ /\.orig\.jpg$/), 'from a file of its own (<md5>.orig.jpg)');
@@ -677,7 +679,7 @@ guard(sub {
     is_count(scalar(@got), 1, '... and answers at once');
 });
 
-section('10g. an original that is not an image (a PDF upload) is a failure, never resized');
+section('10g. an original that is not an image (a PDF upload) is final: never resized, never downloaded twice');
 guard(sub {
     reset_all();
     my $h = $CF->can('handler');
@@ -685,11 +687,19 @@ guard(sub {
     $h->($REL, '', sub { push @got, $_[0] });
     refuse($REQS[0], '404 Not Found');
     answer($REQS[1], type => 'application/pdf', body => '%PDF');
-    fire(2);
-    answer($REQS[2], type => 'application/pdf', body => '%PDF') if $REQS[2];
-    is_count(scalar(@got), 1, 'the waiter is answered');
+    # Code review 2026-11-24: it took the ordinary retry, a second multi-MB download
+    # of a file whose type cannot change in 2 s.
+    is_count(count_timers(2), 0, 'no retry is scheduled for it');
+    is_count(scalar(@got), 1, 'the waiter is answered at once');
     ok(defined $got[0] && $got[0] eq '', "with ''");
+    fire(2);
+    is_count(scalar(@REQS), 2, 'two downloads in all: the thumbnail and the original, once');
     is_count(scalar(@RESIZE), 0, 'the resizer is never asked');
+    # The control: the THUMBNAIL answering a non-image is still retried once (as before).
+    reset_all();
+    $h->($REL, '', sub {});
+    answer($REQS[0], type => 'text/html', body => '<html>busy</html>');
+    is_count(count_timers(2), 1, 'a thumbnail that is not an image is still retried once');
 });
 
 section('10h. init clears a leftover original too');
