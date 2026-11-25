@@ -2046,5 +2046,48 @@ section('4i. review of 1.0.19: the browse stage is transient; the tick asks the 
     reset_world();
 }
 
+# ==========================================================================
+section('announce. every warm request tells CoverFetch first (1.0.53): it is not a device');
+# ==========================================================================
+# CoverFetch holds at most HOLD_MAX device requests and answers a device early when
+# its cover has no thumbnail. The warm's request comes through the same proxy and looks
+# like one; answered '' there, _coverLaunch's check finds no proxy entry and holds
+# the cover for a day. So it announces its proxy path (CoverFetch::warmDue) before
+# its request goes out, and the next request for that cover is the warm's.
+{
+    our @WARM_DUE;
+    {
+        no warnings qw(once redefine);
+        package Plugins::ListenBrainzFreshReleases::CoverFetch;
+        sub warmDue { my ($c, $path) = @_; push @main::WARM_DUE, [ $path, scalar(@main::HTTP_GETS) ]; return 1 }
+    }
+    reset_world(); $n = 0;
+    @HTTP_GETS = (); @WARM_DUE = ();
+    T::_warmCovers([ map { rel() } 1 .. 3 ], 'test');
+    1 while http_settle();
+    my $sent = scalar @HTTP_GETS;
+    ok($sent >= 3, "precondition: the warm sent its requests ($sent)");
+    is_count(scalar(@WARM_DUE), $sent, 'one announcement per request');
+    my $ok = 1;
+    for my $i (0 .. $#WARM_DUE) {
+        my ($path, $gets) = @{ $WARM_DUE[$i] };
+        (my $u = $HTTP_GETS[$i]) =~ s{^http://[^/]+}{};
+        $ok = 0 unless $u eq $path && $gets == $i;
+    }
+    ok($ok, 'each announces its OWN path, before its request goes out');
+    reset_world(); $n = 0;
+    {
+        no warnings qw(once redefine);
+        package Plugins::ListenBrainzFreshReleases::CoverFetch;
+        local *warmDue = sub { die "not loaded\n" };
+        @main::HTTP_GETS = ();
+        T::_warmCovers([ T::rel() ], 'test') if T->can('rel');
+        T::_warmCovers([ main::rel() ], 'test') unless T->can('rel');
+    }
+    1 while http_settle();
+    ok(scalar(@HTTP_GETS) >= 1, 'an announcement that dies does not stop the request (the warm is not its to fail)');
+    reset_world();
+}
+
 print "\n" . ('=' x 74) . "\n$pass passed, $fail failed.\n";
 exit($fail ? 1 : 0);

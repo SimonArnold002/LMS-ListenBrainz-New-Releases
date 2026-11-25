@@ -3497,8 +3497,8 @@ my $mbBusyUntil = 0;
 my $mbDelay     = 0;
 
 # ONE CLOCK, Time::HiRes (2026-11-24, Simon: "we need to fix the mb issue"). The
-# deadline was built from whole-second core time() while _mbPump and
-# _mbQueueWait compare it against Time::HiRes::time() and hand it to setTimer, so
+# deadline was built from whole-second core time() while _mbPump
+# compares it against Time::HiRes::time() and hands it to setTimer, so
 # a back-off ended up to a second early (Discography ledger A2 `is NOT a finding —
 # no writer`, 2026-09-20). That entry's premise ("LBF never earns a 503") has not
 # held since MusicBrainz's global limiter began refusing ~1 request in 4 (ledger
@@ -3519,12 +3519,14 @@ sub _mbIsRateLimited {
     return $err =~ /rate limit|exceeding the allowable|too many requests|\b503\b|\b429\b/i ? 1 : 0;
 }
 
+# ($why): what refused, for the log's words only ("rate limit" when not given).
 sub _mbNoteLimit {
+    my ($why) = @_;
     $mbDelay = $mbDelay ? $mbDelay * 2 : MB_BACKOFF_START;
     $mbDelay = MB_BACKOFF_MAX if $mbDelay > MB_BACKOFF_MAX;
     my $until = Time::HiRes::time() + $mbDelay;
     $mbBusyUntil = $until if $until > $mbBusyUntil;   # only ever outward
-    $log->warn("MusicBrainz rate limit — backing off ${mbDelay}s");
+    $log->warn('MusicBrainz ' . ($why // 'rate limit') . " — backing off ${mbDelay}s");
     return $mbDelay;
 }
 
@@ -3552,19 +3554,19 @@ sub _mbNoteOk { $mbDelay = 0; return }
 #
 # A SHED is the other 503 that is not ours (measured 2026-09-20, memory
 # musicbrainz-rate-limit-queue): `X-RateLimit-Who: *-shed`, Retry-After 0, their
-# search cluster momentarily busy. Retried the same way, never under MB_SHED_WAIT.
+# search cluster momentarily busy. Retried the same way, after 0.5 s.
 #
-# THE RULE (the same as Discography's): a shed or a global refusal naming a wait
-# of 0 to MB_GLOBAL_WAIT_MAX seconds (a shed naming none counts as 0) goes back to
-# the FRONT of the queue and is sent again after that wait and never before the
-# queue's own slot (MB_GAP after the request it repeats), up to MB_SHED_RETRIES
-# times. Nothing else changes: a longer wait of EITHER kind, a global refusal
-# naming no wait, a 429, a 503 without `global`/`shed` all fail the request and
-# move the back-off curve as before. THE CEILING IS FOR SHEDS TOO (1.0.50, code
-# review 2026-11-24): every retry moves the whole queue's $mbNextAt, so an
-# uncapped shed naming 300 s would have held every MusicBrainz request three times
-# 300 s, where _mbNoteLimit never holds it past MB_BACKOFF_MAX (30 s). Every shed
-# measured names 0. A shed that exhausts its retries
+# THE RULE (the same as Discography's): a shed, or a global refusal naming a wait
+# of 0 to MB_GLOBAL_WAIT_MAX seconds, goes back to the FRONT of the queue and is
+# sent again after that wait and never before the queue's own slot (MB_GAP after
+# the request it repeats), up to MB_SHED_RETRIES times. Nothing else changes: a
+# longer wait, no wait named, a 429, a 503 without `global`/`shed` all fail the
+# request and move the back-off curve as before. REMOVED 1.0.52 (Simon 2026-11-24,
+# "it was added from a review ... and should not have been"; the Discography
+# session removed the same): a ceiling on a shed's wait, MB_SHED_WAIT as a true
+# floor, a shed naming a date refused, the back-off holding the wait named. None
+# was ever seen to happen: every shed measured names 0, every global refusal 1.
+# Do not re-add one from a review without a case. A shed that exhausts its retries
 # fails the request but does NOT move the curve (it is their weather); a global
 # refusal that exhausts them does (four in a row is a refusal worth pausing for).
 #
@@ -3580,8 +3582,8 @@ sub _mbNoteOk { $mbDelay = 0; return }
 # reads as "no"), which is why the contract is "pass everything", never "pass the
 # right one".
 use constant MB_SHED_RETRIES    => 3;
-use constant MB_SHED_WAIT       => 0.5;   # a shed's floor (it names 0, or less than this)
-use constant MB_GLOBAL_WAIT_MAX => 5;     # a refusal, global OR shed, asking for longer is a real refusal
+use constant MB_SHED_WAIT       => 0.5;   # a shed naming Retry-After: 0 (or none) waits this
+use constant MB_GLOBAL_WAIT_MAX => 5;     # a global refusal asking for longer is a real refusal
 
 sub _mbIsShed {
     for my $r (@_) {
@@ -3602,6 +3604,27 @@ sub _mbIsGlobalRetry {
         return 1 if defined $ra && $ra =~ /^\s*(\d+(?:\.\d+)?)\s*$/ && $1 <= MB_GLOBAL_WAIT_MAX;
     }
     return 0;
+}
+
+# A refusal from MusicBrainz's GLOBAL limiter, whatever wait it names (the log's
+# word for it only; _mbIsGlobalRetry decides a retry).
+sub _mbIsGlobal {
+    for my $r (@_) {
+        next unless ref $r;
+        return 1 if (eval { $r->header('X-RateLimit-Who') } // '') =~ /^\s*global\s*$/i;
+    }
+    return 0;
+}
+
+# The Retry-After the refusal names, as sent (a number, a date, anything), or undef.
+# For the log's words only.
+sub _mbRetryAfterRaw {
+    for my $r (@_) {
+        next unless ref $r;
+        my $ra = eval { $r->header('Retry-After') };
+        return $ra if defined $ra && length $ra;
+    }
+    return undef;
 }
 
 # Retry-After in seconds when the server names one as a number, else 0.
@@ -3671,7 +3694,12 @@ sub _mbGet {
     my ($url, $onOk, $onErr, %opt) = @_;
     my $job = { url => $url, ok => ($onOk || sub {}), err => ($onErr || sub {}),
                 timeout => ($opt{timeout} || 15), onSend => $opt{onSend},
-                front => ($opt{front} ? 1 : 0) };
+                front => ($opt{front} ? 1 : 0),
+                # A caller that stops waiting (the connection check). `deadline`: no RETRY
+                # that could only be sent after it; `expires`: nothing at all sent after
+                # it (Time::HiRes epochs, or undef). The second is later than the first,
+                # or a first send still inside the wait would be lost.
+                deadline => $opt{deadline}, expires => $opt{expires} };
     unless (_mbIsPublicUrl($url)) { _mbSend($job, 0); return }
     if ($job->{front}) {
         # After the front jobs already waiting, so two probes keep their own order.
@@ -3684,13 +3712,6 @@ sub _mbGet {
     }
     _mbPump();
     return;
-}
-
-# Seconds until the queue may send again (0 = now), for the connection check.
-sub _mbQueueWait {
-    my $now = Time::HiRes::time();
-    my $at  = $mbNextAt > $mbBusyUntil ? $mbNextAt : $mbBusyUntil;
-    return $at > $now ? $at - $now : 0;
 }
 
 # A LOOP, NOT RECURSION, AND RE-ENTRY IS FOLDED INTO IT. A callback that lands
@@ -3711,6 +3732,14 @@ sub _mbPump {
                 last;
             }
             my $job = shift @mbQueue;
+            # ITS CALLER HAS STOPPED WAITING (the connection check, closed): not sent, so it
+            # cannot go out ahead of the warm's own lookups after the report that asked for it.
+            # One that was sent before (a retry waiting its turn) is answered with what it got,
+            # as nothing here is left waiting; one never sent needs no answer.
+            if (defined $job->{expires} && $now > $job->{expires}) {
+                if (my $last = $job->{lastErr}) { eval { $job->{err}->(@$last); 1 } or $log->warn("MusicBrainz: an expired request could not be answered: $@") }
+                next;
+            }
             $mbInFlight = 1;
             $mbNextAt   = $now + MB_GAP;
             _mbSend($job, 1);
@@ -3745,29 +3774,40 @@ sub _mbSend {
             # A SHED OR A SHORT GLOBAL REFUSAL IS RETRIED, NOT REPORTED (see
             # _mbIsGlobalRetry). Bounded: after MB_SHED_RETRIES it falls through and
             # is reported like any other error. Not once the watchdog has answered
-            # the caller ($already). A shed naming more than MB_GLOBAL_WAIT_MAX is
-            # not one: it fails and backs off below like any other refusal.
-            my $ra     = _mbRetryAfter(@_);
-            my $shed   = $public && _mbIsShed(@_) && $ra <= MB_GLOBAL_WAIT_MAX;
+            # the caller ($already).
+            my $raRaw  = _mbRetryAfterRaw(@_);   # for the log's words only
+            my $shed   = $public && _mbIsShed(@_);
             my $global = $public && !$shed && _mbIsGlobalRetry(@_);
-            if (!$already && ($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {
-                # A global refusal waits what it names (0 = only the queue's own slot:
-                # $mbNextAt, this request's send + MB_GAP, already holds the retry a
-                # full gap after the request it repeats); a shed what it names, never
-                # under MB_SHED_WAIT.
-                my $wait = $global ? $ra : ($ra > MB_SHED_WAIT ? $ra : MB_SHED_WAIT);
-                my $at   = Time::HiRes::time() + $wait;
+            # A global refusal waits what it names (0 = only the queue's own slot:
+            # $mbNextAt, this request's send + MB_GAP, already holds the retry a
+            # full gap after the request it repeats); a shed what it names, else MB_SHED_WAIT.
+            my $wait = $global ? _mbRetryAfter(@_) : (_mbRetryAfter(@_) || MB_SHED_WAIT);
+            my $at   = Time::HiRes::time() + $wait;
+            $at = $mbNextAt if $mbNextAt > $at;
+            # A caller with a deadline (the connection check, 12 s): a retry that could
+            # only go out after it answers no one, so the request fails now, and nothing
+            # backs off over it - the queue is not at fault that its caller stopped waiting.
+            my $cut = defined $job->{deadline} && $at > $job->{deadline} ? 1 : 0;
+            if (!$already && !$cut && ($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {
                 $mbNextAt = $at if $at > $mbNextAt;
+                $job->{lastErr} = [@_];
                 # Back to the FRONT: this job already waited its turn, and its caller
                 # is stalled behind it.
                 unshift @mbQueue, $job;
-                $log->info('MusicBrainz ' . ($global ? "global limit (Retry-After: $wait)" : 'shed')
-                         . " on $job->{url} - retry $job->{tries}/" . MB_SHED_RETRIES);
+                # What it said and what the queue does.
+                $log->info('MusicBrainz ' . ($global ? 'global limit' : 'shed')
+                         . ' (Retry-After: ' . ($raRaw // 'none') . ')'
+                         . " on $job->{url} - retry $job->{tries}/" . MB_SHED_RETRIES
+                         . ($wait ? " in ${wait}s" : ' at the next slot'));
                 $release->();        # frees the slot and pumps; the job is queued
                 return;
             }
             # An exhausted shed is their weather: it fails the request, the curve stays.
-            _mbNoteLimit() if $public && !$shed && _mbIsRateLimited($_[0], $_[1]);
+            # The back-off line says what refused: the global limiter is not a limit of ours.
+            if ($public && !$shed && !($cut && $global) && _mbIsRateLimited($_[0], $_[1])) {
+                _mbNoteLimit((_mbIsGlobal(@_) ? 'global limit' : 'rate limit')
+                             . (defined $raRaw ? " (Retry-After: $raRaw)" : ''));
+            }
             $release->();
             $job->{err}->(@_) unless $already;
         },
@@ -5363,7 +5403,10 @@ sub hostedHeaders {
 # The one MusicBrainz queue, for the connection check: its probes must be paced
 # with everything else the plugin is sending, not beside it.
 sub mbGet       { shift; _mbGet(@_) }
-sub mbQueueWait { _mbQueueWait() }
+# Seconds of BACK-OFF only (MusicBrainz refused us and the curve is holding), for the
+# connection check: the queue's own wait also counts the gap and a retry's own short
+# wait, which are not a refusal.
+sub mbBackoffWait { _mbWait() }
 
 # What a caller's error handler receives when the queue's watchdog gives up on a
 # request whose transport never called back. Shaped like a SimpleAsyncHTTP

@@ -49,6 +49,9 @@ use constant PROBE_TIMEOUT => 8;
 # with it the settings page) open indefinitely. A target still running when it
 # fires keeps its pre-filled 'timed out' row, so the report is always complete.
 use constant OVERALL_DEADLINE => 12;
+# The last retry of a probe goes out this long before the report closes: a round trip
+# (0.2-0.7 s measured) and the queue's own gap (1.1 s) fit.
+use constant RETRY_MARGIN => 2;
 
 # Gap between two probes of the SAME remote host that do NOT go through the
 # plugin's MusicBrainz queue — today, only the fallback when API::mbGet is missing.
@@ -74,6 +77,11 @@ sub run {
     my ($class, $cb) = @_;
 
     my @targets = _targets();
+    # When this report closes, on the one clock the queue reads (its timer below too: a
+    # whole-second time() closed it up to a second early). A probe's RETRY may be sent up
+    # to RETRY_MARGIN before it, so its answer arrives in time, and NOTHING of the report's
+    # is sent after it.
+    my $closesAt = Time::HiRes::time() + OVERALL_DEADLINE;
     my @rows;
     my $pending = 0;
     my $done    = 0;
@@ -133,7 +141,7 @@ sub run {
         return;
     }
 
-    $timer = Slim::Utils::Timers::setTimer(undef, time() + OVERALL_DEADLINE, $finish);
+    $timer = Slim::Utils::Timers::setTimer(undef, $closesAt, $finish);
 
     # SAME-HOST PROBES ARE STAGGERED. The MusicBrainz identity row and the search-
     # index row are built from the same _mbBase, so on a default install with no
@@ -213,7 +221,12 @@ sub run {
             if ($queued) {
                 # $started is set when the queue actually sends, so the row reports
                 # its round trip rather than its wait in the queue.
+                # `deadline`: a retry that could only be answered after the report closes
+                # answers no one; the row then reads HTTP 503, not 'timed out' (1.0.53).
+                # `expires`: a probe still queued then is never sent (1.0.55); the row
+                # reads "not probed", and the warm's own lookups go out first.
                 API_PKG->mbGet($t->{url}, $okcb, $errcb, timeout => PROBE_TIMEOUT, front => 1,
+                               deadline => $closesAt - RETRY_MARGIN, expires => $closesAt,
                                onSend => sub { $started = Time::HiRes::time(); $sent[$i] = 1 });
                 return;
             }
@@ -253,7 +266,10 @@ sub _targets {
     # MusicBrainz is backing off after refusing this server (503). A probe sent now
     # would only wait in the queue past this report's deadline and read "timed out",
     # which hides the actual finding — so say it instead. Past the normal 1.1s gap.
-    my $mbHold = ($mbPublic && API_PKG->can('mbQueueWait')) ? API_PKG->mbQueueWait : 0;
+    # BACK-OFF ONLY (1.0.53). The queue's own wait also counts the courtesy gap and a
+    # busy refusal's own short retry wait, and read as a refusal those blamed this
+    # server for MusicBrainz's global limiter.
+    my $mbHold = ($mbPublic && API_PKG->can('mbBackoffWait')) ? API_PKG->mbBackoffWait : 0;
     my $mbPreset = $mbHold > 2
         ? [ 'warn', sprintf('MusicBrainz is refusing this server right now (503); the plugin is '
                           . 'backing off for %ds - not probed', int($mbHold + 0.5)) ]

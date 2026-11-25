@@ -4091,8 +4091,9 @@ sub warmFeeds {
 # could never equal); the Classic skin draws no row covers at all (Ledger §A2
 # `WEB-SKIN DIVIDERS ARE TEXTAREA`). They cost ~135 KB of disk a release and
 # served only Material 6.4.11. Simon, 2026-10-14: warm the full-size cover only.
-# Any other size a client asks is cut by the proxy on first sight — a TLS 1.2
-# download, so a short wait for that cover, not a server freeze.
+# Any other size a client asks is cut by the proxy on first sight: from the
+# unsized cover this warm cached, with no download (CoverFetch::_fromCache,
+# 1.0.54), or, when that is not cached yet, after a TLS 1.2 download.
 use constant COVER_SPECS => [''];
 
 # Covers warmed per feed per pass.
@@ -5117,6 +5118,14 @@ sub _coverLaunch {
         my $ok = eval {
             require Slim::Networking::SimpleAsyncHTTP;
             my $port = preferences('server')->get('httpport') || 9000;
+
+            # THE WARM ANNOUNCES ITSELF (1.0.53). CoverFetch holds at most HOLD_MAX device
+            # requests and answers a device early when its cover has no thumbnail; this
+            # request comes through the same proxy and looks like a device's, so it says
+            # first that the next request for this cover is the warm's, which is
+            # neither capped nor answered early (a '' here would find no proxy entry and
+            # record a 24 h miss). Not ours to fail: the request goes out either way.
+            eval { Plugins::ListenBrainzFreshReleases::CoverFetch->warmDue($path); 1 };
 
             Slim::Networking::SimpleAsyncHTTP->new(
                 sub {

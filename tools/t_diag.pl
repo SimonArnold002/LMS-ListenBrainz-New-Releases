@@ -562,14 +562,16 @@ print "\n9. PUBLIC MUSICBRAINZ PROBES GO THROUGH THE PLUGIN'S ONE QUEUE (2026-09
     no warnings qw(redefine once);
     local $Plugins::ListenBrainzFreshReleases::API::MB_BASE   = 'https://musicbrainz.org/ws/2/';
     local $Plugins::ListenBrainzFreshReleases::API::MB_PUBLIC = 1;
-    my (@queued, $hold);
+    my (@queued, $hold, @deadlines, @expires);
     local *Plugins::ListenBrainzFreshReleases::API::mbGet = sub {
         my ($class, $url, $okcb, $errcb, %o) = @_;
         push @queued, $url;
+        push @deadlines, $o{deadline};
+        push @expires, $o{expires};
         $o{onSend}->() if ref $o{onSend} eq 'CODE';
         Slim::Networking::SimpleAsyncHTTP->new($okcb, $errcb)->get($url);
     };
-    local *Plugins::ListenBrainzFreshReleases::API::mbQueueWait = sub { $hold };
+    local *Plugins::ListenBrainzFreshReleases::API::mbBackoffWait = sub { $hold };
 
     setPrefs(username => 'simon', token => 'x' x 36);
     routes(healthy_public());
@@ -586,6 +588,31 @@ print "\n9. PUBLIC MUSICBRAINZ PROBES GO THROUGH THE PLUGIN'S ONE QUEUE (2026-09
     my $r = byKey($rows);
     ok($r->{musicbrainz}{status} eq 'ok' && $r->{mb_search}{status} eq 'ok',
        'both rows settle ok through the queue');
+    ok(@deadlines >= 2 && !scalar(grep { !defined $_ } @deadlines),
+       'both probes carry the last moment a retry may go out (a retry after it answers no one)');
+    ok(@expires >= 2 && !scalar(grep { !defined $_ } @expires),
+       'and the moment nothing of theirs may be sent at all');
+    ok(abs($expires[0] - (Time::HiRes::time() + 12)) < 2,
+       'nothing is sent past OVERALL_DEADLINE (the 12 s report)');
+    ok($expires[0] - $deadlines[0] > 1.9 && $expires[0] - $deadlines[0] < 2.1,
+       'a retry may go out 2 s before that and no later (it has to be answered in time)');
+    # The timer that closes the report is on the SAME instant: it was built from
+    # whole-second time(), so the report could close up to 1 s before the moment the
+    # probes were told, and a retry they were allowed went unanswered.
+    my @closing = grep { $_->{when} == $expires[-1] } @Slim::Utils::Timers::T;
+    ok(@closing == 1, 'one timer closes the report, on the instant the probes were given');
+
+    # A retry wait is NOT a back-off (1.0.53): it used to preset "refusing this server".
+    # The accessor that counted it is gone (1.0.55); one put back would be read here.
+    {
+        local *Plugins::ListenBrainzFreshReleases::API::mbQueueWait = sub { 4 };
+        @queued = (); $hold = 0;
+        ($rows) = runDiagFired();
+        $r = byKey($rows);
+        ok(@queued == 2 && $r->{musicbrainz}{status} eq 'ok',
+           'a busy refusal\'s own wait does not read as a back-off: the probes are sent');
+    }
+    @queued = ();
 
     # MusicBrainz backing off: say so, send nothing.
     @queued = (); $hold = 20;
@@ -622,7 +649,7 @@ print "\n10. A PROBE THE QUEUE NEVER REACHED IS 'NOT PROBED', NOT A TIMEOUT (202
         return if $busy++;                              # queued behind the one in flight
         $o{onSend}->() if ref $o{onSend} eq 'CODE';     # sent; never answers
     };
-    local *Plugins::ListenBrainzFreshReleases::API::mbQueueWait = sub { 0 };
+    local *Plugins::ListenBrainzFreshReleases::API::mbBackoffWait = sub { 0 };
 
     setPrefs(username => 'simon', token => 'x' x 36);
     routes(healthy_public());

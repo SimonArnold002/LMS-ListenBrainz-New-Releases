@@ -20,14 +20,14 @@ SUITE_S = 60
 
 TEST = "return 1 if defined $ra && $ra =~ /^\\s*(\\d+(?:\\.\\d+)?)\\s*$/ && $1 <= MB_GLOBAL_WAIT_MAX;"
 WHO = "next unless (eval { $r->header('X-RateLimit-Who') } // '') =~ /^\\s*global\\s*$/i;\n"
-BRANCH = "if (!$already && ($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {"
-WAIT = "my $wait = $global ? $ra : ($ra > MB_SHED_WAIT ? $ra : MB_SHED_WAIT);"
-SHED = "my $shed   = $public && _mbIsShed(@_) && $ra <= MB_GLOBAL_WAIT_MAX;"
-LIMIT = "_mbNoteLimit() if $public && !$shed && _mbIsRateLimited($_[0], $_[1]);"
+BRANCH = "if (!$already && !$cut && ($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {"
+WAIT = "my $wait = $global ? _mbRetryAfter(@_) : (_mbRetryAfter(@_) || MB_SHED_WAIT);"
+SHED = "my $shed   = $public && _mbIsShed(@_);"
+LIMIT = "if ($public && !$shed && !($cut && $global) && _mbIsRateLimited($_[0], $_[1])) {"
 
 BUGS = [
     ("no retry at all (LBF before the port)",
-     [(BRANCH, "if (0 && !$already && ($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {")]),
+     [(BRANCH, "if (0 && !$already && !$cut && ($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {")]),
     ("only Retry-After: 0 retried (Discography 0.56.104 as it was)",
      [(TEST, "return 1 if defined $ra && $ra =~ /^\\s*0+(?:\\.0*)?\\s*$/;")]),
     ("no ceiling: any wait retried",
@@ -41,26 +41,52 @@ BUGS = [
     ("any limiter retried, an address included",
      [(WHO, "")]),
     ("the named wait ignored: retried at the next slot",
-     [(WAIT, "my $wait = $global ? 0 : ($ra > MB_SHED_WAIT ? $ra : MB_SHED_WAIT);")]),
+     [(WAIT, "my $wait = $global ? 0 : (_mbRetryAfter(@_) || MB_SHED_WAIT);")]),
     ("a shed's floor dropped: retried at Retry-After 0",
-     [(WAIT, "my $wait = $ra;")]),
-    # Code review 2026-11-24: the shed ceiling and a true floor.
-    ("a shed's floor only a default (Retry-After 0.25 waits 0.25)",
-     [(WAIT, "my $wait = $global ? $ra : ($ra || MB_SHED_WAIT);")]),
-    ("no ceiling on a shed: any wait retried, the whole queue held",
-     [(SHED, "my $shed   = $public && _mbIsShed(@_);")]),
-    ("the shed ceiling one short (MB_GLOBAL_WAIT_MAX itself refused)",
-     [(SHED, "my $shed   = $public && _mbIsShed(@_) && $ra < MB_GLOBAL_WAIT_MAX;")]),
+     [(WAIT, "my $wait = _mbRetryAfter(@_);")]),
+    # REMOVED 1.0.52 (Simon 2026-11-24): the review's shed ceiling, floor, date rule and
+    # named back-off wait. Each put back must be caught by the pins of what stands.
+    ("the review's shed ceiling put back (1.0.50)",
+     [(SHED, "my $shed   = $public && _mbIsShed(@_) && _mbRetryAfter(@_) <= MB_GLOBAL_WAIT_MAX;")]),
+    ("the review's floor put back (1.0.50: 0.25 waits 0.5)",
+     [(WAIT, "my $ra = _mbRetryAfter(@_); my $wait = $global ? $ra : ($ra > MB_SHED_WAIT ? $ra : MB_SHED_WAIT);")]),
+    ("a shed naming a date refused (1.0.51)",
+     [(SHED, "my $shed   = $public && _mbIsShed(@_) && (!defined $raRaw || $raRaw =~ /^[0-9.]+$/);")]),
+    ("the back-off honouring the wait named (1.0.51)",
+     [("my $until = Time::HiRes::time() + $mbDelay;",
+       "my $until = Time::HiRes::time() + (($why // '') =~ /Retry-After: (\\d+)/ && $1 > $mbDelay ? $1 : $mbDelay);")]),
+    ("the global limiter's back-off logged as a limit of ours",
+     [("_mbNoteLimit((_mbIsGlobal(@_) ? 'global limit' : 'rate limit')", "_mbNoteLimit('rate limit'")]),
+    # A caller's deadline (1.0.53): the connection check, 12 s.
+    ("the caller's deadline ignored: a retry sent after the report closed",
+     [("my $cut = defined $job->{deadline} && $at > $job->{deadline} ? 1 : 0;", "my $cut = 0;")]),
+    ("the deadline compared without the queue's own slot",
+     [("            $at = $mbNextAt if $mbNextAt > $at;\n", "")]),
+    ("a retry cut by its caller's deadline moves the back-off",
+     [("!($cut && $global) && _mbIsRateLimited", "_mbIsRateLimited")]),
+    ("the connection check's back-off reading the queue's slot",
+     [("sub mbBackoffWait { _mbWait() }", "sub mbBackoffWait { my $w = $mbNextAt - Time::HiRes::time(); $w > 0 ? $w : 0 }")]),
+    # The caller stopped waiting (1.0.55): a job past `expires` is never sent.
+    ("an expired job is sent anyway (it was, before 1.0.55)",
+     [("if (defined $job->{expires} && $now > $job->{expires}) {", "if (0) {")]),
+    ("a job expiring right now is dropped",
+     [("$now > $job->{expires}", "$now >= $job->{expires}")]),
+    ("an expired retry answered by nobody",
+     [("                $job->{lastErr} = [@_];\n", "")]),
+    ("an expired job takes the queue's slot (the next one waits for nothing)",
+     [("                next;\n            }\n            $mbInFlight = 1;", "                $mbInFlight = 1; next;\n            }\n            $mbInFlight = 1;")]),
+    ("the retry line names no wait",
+     [("                         . ($wait ? \" in ${wait}s\" : ' at the next slot'));", "                         );")]),
     ("the retries unbounded",
-     [(BRANCH, "if (!$already && ($shed || $global) && ++$job->{tries} <= 1000) {")]),
+     [(BRANCH, "if (!$already && !$cut && ($shed || $global) && ++$job->{tries} <= 1000) {")]),
     ("retried after the watchdog already answered",
-     [(BRANCH, "if (($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {")]),
+     [(BRANCH, "if (!$cut && ($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {")]),
     ("the retry ignores the queue's slot (sent inside MB_GAP)",
-     [("$mbNextAt = $at if $at > $mbNextAt;", "$mbNextAt = $at;")]),
+     [("$mbNextAt = $at if $at > $mbNextAt;", "$mbNextAt = Time::HiRes::time() + $wait;")]),
     ("the retry queued at the BACK",
      [("unshift @mbQueue, $job;", "push @mbQueue, $job;")]),
     ("an exhausted shed moves the back-off curve",
-     [(LIMIT, "_mbNoteLimit() if $public && _mbIsRateLimited($_[0], $_[1]);")]),
+     [(LIMIT, "if ($public && !($cut && $global) && _mbIsRateLimited($_[0], $_[1])) {")]),
     ("the headers read off the FIRST argument only (the async object, which has none)",
      [("my $global = $public && !$shed && _mbIsGlobalRetry(@_);",
        "my $global = $public && !$shed && _mbIsGlobalRetry($_[0]);")]),

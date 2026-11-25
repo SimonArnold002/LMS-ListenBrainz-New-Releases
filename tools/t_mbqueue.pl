@@ -24,7 +24,7 @@
 #   - _mbPump: ignore $mbBusyUntil                              -> 2 red
 #   - _mbSend: release AFTER the caller's callback, no local     -> 4 red
 #   - _mbSend / _mbIsGlobalRetry: the shed + global retry          -> 4c red
-#     (16 planted bugs, every one caught: python3 -I tools/mut_mbretry.py)
+#     (every planted bug caught: python3 -I tools/mut_mbretry.py)
 #   - _hostedPump: drop `!$hostedInFlight &&`                   -> 5 red
 #   - getTracklist: skip ListenBrainz and go straight to MB     -> 7 red
 
@@ -61,7 +61,7 @@ our (@TIMERS, @HTTP);
     package Slim::Utils::Log;
     sub logger { bless {}, 'T::Log' }
     $INC{'Slim/Utils/Log.pm'} = 1;
-    package T::Log; sub info {} sub warn {} sub error {} sub is_info { 0 }
+    package T::Log; sub info { push @main::LOG, $_[1] } sub warn { push @main::LOG, $_[1] } sub error {} sub is_info { 0 }
 
     package Slim::Utils::Misc;     # no apiHeaders: the literal-header fallback is used
 
@@ -156,8 +156,8 @@ for my $c (qw(MB_GAP MB_WATCHDOG_PAD MB_BACKOFF_START MB_BACKOFF_MAX
 
 my $code = join "\n", map { grab($_) } qw(
     _mbWait _mbIsRateLimited _mbNoteLimit _mbNoteOk
-    _mbIsShed _mbIsGlobalRetry _mbRetryAfter
-    _mbIsPublicUrl _mbGet _mbQueueWait _mbPump _mbSend
+    _mbIsShed _mbIsGlobalRetry _mbIsGlobal _mbRetryAfterRaw _mbRetryAfter
+    _mbIsPublicUrl _mbGet _mbPump _mbSend
     _hostedWait _hostedIsRateLimited _hostedNoteLimit _hostedNoteOk
     _hostedGet _hostedPump _hostedSend
     _lbWait _lbNoteLimit _lbIsRateLimited
@@ -187,7 +187,7 @@ EOF
 
 no warnings 'once';
 sub reset_all {
-    @HTTP = (); @TIMERS = (); $now = 100;
+    @HTTP = (); @TIMERS = (); $now = 100; @main::LOG = ();
     $Slim::Networking::SimpleAsyncHTTP::SYNC = undef;
     @Q::mbQueue = (); $Q::mbInFlight = 0; $Q::mbNextAt = 0; $Q::mbTimer = undef;
     $Q::mbBusyUntil = 0; $Q::mbDelay = 0;
@@ -240,7 +240,6 @@ section '2. MUSICBRAINZ: MB_GAP BETWEEN SENDS, AND NOTHING DURING A 503 BACKOFF'
     $HTTP[0]->fail(error => '503 Service Temporarily Unavailable');
     is(scalar @err, 1, 'the refused caller\'s error path runs once');
     ok(Q::_mbWait() > 0, 'the queue itself noted the limit on the shared backoff');
-    ok(Q::_mbQueueWait() > 2, '...and reports the wait, for the connection check');
     advance(104.9);
     is(scalar @HTTP, 1, 'nothing is sent while the backoff is in force');
     advance(105.1);
@@ -420,33 +419,34 @@ section '4c. MUSICBRAINZ: A SHED OR A SHORT GLOBAL REFUSAL IS RETRIED, NOT FAILE
     is(Q::_mbWait(), 0, '...but does NOT start the back-off (their weather, not our limit)');
     is($Q::mbDelay, 0, '...nor move the curve');
 
-    # MB_SHED_WAIT is a FLOOR, not only the default for 0 (code review 2026-11-24).
+    # NO CEILING, NO TRUE FLOOR (removed 1.0.52; Simon 2026-11-24: "it was added from a
+    # review ... and should not have been"; the Discography session removed the same).
+    # A shed waits the number it names, else MB_SHED_WAIT, whatever that is: every shed
+    # measured names 0. Do not re-add a ceiling, a floor, a date rule or a back-off
+    # that honours the named wait from a review without a case. Pinned as it stands.
     my $shedRA = sub { (code => 503, headers => { %{ $SHED{headers} }, 'Retry-After' => $_[0] }) };
-    reset_all(); @err = ();
-    Q::_mbGet("${PUB}s", sub {}, sub { push @err, 's' });
-    advance(101);
-    $HTTP[0]->refuse($shedRA->('0.25'));
-    advance(101 + Q::MB_SHED_WAIT() - 0.05);
-    is(scalar @HTTP, 1, 'a shed naming Retry-After: 0.25 still waits MB_SHED_WAIT');
-    advance(101 + Q::MB_SHED_WAIT());
-    is(scalar @HTTP, 2, '...and is then re-sent');
-    # A shed naming a longer wait inside the ceiling waits all of it.
-    reset_all(); @err = ();
-    Q::_mbGet("${PUB}s", sub {}, sub { push @err, 's' });
-    advance(101);
-    $HTTP[0]->refuse($shedRA->(Q::MB_GLOBAL_WAIT_MAX()));
-    advance(101 + Q::MB_GLOBAL_WAIT_MAX() - 0.05);
-    is(scalar @HTTP, 1, 'a shed naming exactly MB_GLOBAL_WAIT_MAX waits it in full');
-    advance(101 + Q::MB_GLOBAL_WAIT_MAX());
-    ok(@HTTP == 2 && !@err, '...then is retried, the caller untold (the ceiling is inclusive)');
+    my %noRA = %{ $SHED{headers} }; delete $noRA{'Retry-After'};
+    for my $case (
+        [ 'a shed naming 8 s',    [ $shedRA->(8) ],     8 ],
+        [ 'a shed naming 0.25 s', [ $shedRA->('0.25') ], 0.25 ],
+        [ 'a shed naming 300 s',  [ $shedRA->(300) ],   300 ],
+        [ 'a shed naming a date', [ $shedRA->('Wed, 25 Nov 2026 10:00:00 GMT') ], Q::MB_SHED_WAIT() ],
+        [ 'a shed naming no wait', [ code => 503, headers => \%noRA ], Q::MB_SHED_WAIT() ],
+    ) {
+        my ($name, $r, $wait) = @$case;
+        reset_all(); @err = ();
+        Q::_mbGet("${PUB}s", sub {}, sub { push @err, 's' });
+        advance(101);                              # a slow refusal: the slot (101.1) is near
+        $HTTP[0]->refuse(@$r);
+        advance(101 + $wait - 0.05);
+        is(scalar @HTTP, 1, "$name is waited, not sooner");
+        advance(101 + $wait);
+        ok(@HTTP == 2 && !@err && Q::_mbWait() == 0, '...then re-sent, the caller untold, no back-off');
+    }
 
     # (e) Everything else is exactly as before: fails at once and backs off.
     for my $case (
         [ 'a global refusal asking for more than MB_GLOBAL_WAIT_MAX', $GLOBAL->(Q::MB_GLOBAL_WAIT_MAX() + 1) ],
-        # THE SHED CEILING (code review 2026-11-24): uncapped, a shed naming 300 s
-        # would hold the whole queue three times 300 s.
-        [ 'a shed asking for more than MB_GLOBAL_WAIT_MAX', $shedRA->(Q::MB_GLOBAL_WAIT_MAX() + 1) ],
-        [ 'a shed asking for 300 s',              $shedRA->(300) ],
         [ 'a global refusal naming no wait',      $GLOBAL->(undef) ],
         [ 'a global refusal naming a date',       $GLOBAL->('Wed, 25 Nov 2026 10:00:00 GMT') ],
         [ 'a refusal naming an address',          code => 503, headers => { 'X-RateLimit-Who' => '203.0.113.9', 'Retry-After' => 1 } ],
@@ -470,6 +470,123 @@ section '4c. MUSICBRAINZ: A SHED OR A SHORT GLOBAL REFUSAL IS RETRIED, NOT FAILE
     is(scalar @HTTP, 1, 'a global wait of exactly MB_GLOBAL_WAIT_MAX is waited in full');
     advance(100 + Q::MB_GLOBAL_WAIT_MAX());
     ok(@HTTP == 2 && !@err, '...then retried, the caller untold');
+
+    # (e2) THE BACK-OFF IS THE CURVE, whatever wait the refusal names (the named wait
+    # was removed 1.0.52 with the shed rules above), and the log says what refused.
+    for my $case (
+        [ 'a plain 503',                 [ code => 503 ], qr/rate limit/ ],
+        [ 'an address naming 1 s',       [ code => 503, headers => { 'X-RateLimit-Who' => '203.0.113.9', 'Retry-After' => 1 } ],
+          qr/rate limit \(Retry-After: 1\)/ ],
+        [ 'a global refusal naming 8 s', [ $GLOBAL->(8) ], qr/global limit \(Retry-After: 8\)/ ],
+        [ 'a global refusal naming a date', [ $GLOBAL->('Wed, 25 Nov 2026 10:00:00 GMT') ],
+          qr/global limit \(Retry-After: Wed, 25 Nov 2026 10:00:00 GMT\)/ ],
+    ) {
+        my ($name, $r, $line) = @$case;
+        reset_all();
+        Q::_mbGet("${PUB}x", sub {}, sub {});
+        $HTTP[0]->refuse(@$r);
+        my $w = Q::_mbWait();
+        ok(abs($w - Q::MB_BACKOFF_START()) < 0.01, "$name backs off the curve's 5 s (got $w)");
+        my ($l) = grep { /backing off/ } @main::LOG;
+        ok(defined $l && $l =~ $line && $l =~ /backing off 5s/, "... and says so: " . ($l // '(no line)'));
+    }
+    # The curve still moves as before: the second refusal holds 10 s.
+    reset_all();
+    Q::_mbGet("${PUB}x", sub {}, sub {});
+    $HTTP[0]->refuse(code => 503);
+    advance(200);
+    Q::_mbGet("${PUB}y", sub {}, sub {});
+    advance(300);
+    $HTTP[-1]->refuse(code => 503);
+    ok(abs(Q::_mbWait() - 10) < 0.01, 'the curve moves as before: a second refusal holds 10 s');
+    # A retried shed's line names what it said and the wait.
+    reset_all();
+    Q::_mbGet("${PUB}x", sub {}, sub {});
+    $HTTP[0]->refuse(%SHED);
+    my ($rl) = grep { /retry 1\// } @main::LOG;
+    ok(defined $rl && $rl =~ /shed \(Retry-After: 0\)/ && $rl =~ /in 0\.5s/, 'a retried shed logs what it said and its wait: ' . ($rl // '(no line)'));
+    reset_all();
+    Q::_mbGet("${PUB}x", sub {}, sub {});
+    $HTTP[0]->refuse($shedRA->(8));
+    ($rl) = grep { /retry 1\// } @main::LOG;
+    ok(defined $rl && $rl =~ /shed \(Retry-After: 8\)/ && $rl =~ /in 8s/, '... whatever it names: ' . ($rl // '(no line)'));
+    reset_all();
+    Q::_mbGet("${PUB}x", sub {}, sub {});
+    $HTTP[0]->refuse($GLOBAL->(0));
+    ($rl) = grep { /retry 1\// } @main::LOG;
+    ok(defined $rl && $rl =~ /global limit \(Retry-After: 0\)/ && $rl =~ /at the next slot/, 'a global "now" logs the next slot: ' . ($rl // '(no line)'));
+
+    # (e3) A CALLER'S DEADLINE (1.0.53): the connection check answers at 12 s, so a retry
+    # that could only be sent after it answers no one. The request fails then, and the
+    # queue does not back off over a caller that stopped waiting.
+    reset_all(); @err = ();
+    Q::_mbGet("${PUB}d", sub {}, sub { push @err, 'd' }, deadline => 101.0);
+    advance(100.25);
+    $HTTP[0]->refuse($GLOBAL->(1));                # the retry would go at 101.25
+    is(scalar @err, 1, "a retry past the caller's deadline is not made: the request fails at once");
+    is(Q::_mbWait(), 0, '...and nothing backs off');
+    is($Q::mbDelay, 0, '...nor moves the curve');
+    advance(140);
+    is(scalar @HTTP, 1, '...and is never re-sent');
+    reset_all(); @err = ();
+    Q::_mbGet("${PUB}d", sub {}, sub { push @err, 'd' }, deadline => 102.0);
+    advance(100.25);
+    $HTTP[0]->refuse($GLOBAL->(1));
+    is(scalar @err, 0, 'a retry that fits the deadline is made, the caller untold');
+    advance(101.25);
+    is(scalar @HTTP, 2, '...at its time');
+    reset_all(); @err = ();
+    Q::_mbGet("${PUB}d", sub {}, sub { push @err, 'd' }, deadline => 101.0);
+    advance(100.25);
+    $HTTP[0]->refuse(%SHED);                        # due at 100.75 but the queue's slot is 101.1
+    is(scalar @err, 1, "a shed is held to the deadline too (the queue's own slot counts)");
+    is(Q::_mbWait(), 0, '...without a back-off');
+    reset_all(); @err = ();
+    Q::_mbGet("${PUB}d", sub {}, sub { push @err, 'd' }, deadline => 101.0);
+    advance(100.25);
+    $HTTP[0]->refuse(code => 503);
+    is(scalar @err, 1, 'a real refusal fails whatever the deadline');
+    ok(Q::_mbWait() > 0, '...and still backs off (it is not the deadline that refused)');
+
+    # (e4) THE CALLER STOPPED WAITING (1.0.55): a job past `expires` is never sent. Queued
+    # behind a slow request, it used to go out after the report that asked had closed,
+    # ahead of the warm's own lookups.
+    reset_all(); @err = (); my @ok2;
+    Q::_mbGet("${PUB}slow", sub {}, sub {});
+    Q::_mbGet("${PUB}late", sub { push @ok2, 'ok' }, sub { push @err, 'e' }, front => 1, expires => 102.0);
+    Q::_mbGet("${PUB}warm", sub { push @ok2, 'warm' });
+    advance(105);
+    $HTTP[0]->answer;                                   # the slow one answers at 105, past it
+    is(scalar(grep { $_->{url} =~ /late/ } @HTTP), 0, 'an unsent job past its expiry is never sent');
+    ok(scalar(grep { $_->{url} =~ /warm/ } @HTTP), '...and what waited behind it goes out');
+    is(scalar @err, 0, '...and its caller, gone, is not called');
+    # Just inside its expiry it is sent as ever.
+    reset_all(); @err = ();
+    Q::_mbGet("${PUB}slow", sub {}, sub {});
+    Q::_mbGet("${PUB}late", sub {}, sub {}, front => 1, expires => 103.0);
+    advance(103.0);
+    $HTTP[0]->answer;
+    ok(scalar(grep { $_->{url} =~ /late/ } @HTTP), 'a job still inside its expiry is sent');
+    # A RETRY past its expiry (the queue held it back) is not re-sent: it is answered with
+    # the refusal it got, so a caller that still waits is not left hanging.
+    reset_all(); @err = ();
+    Q::_mbGet("${PUB}r", sub {}, sub { push @err, 'e' }, front => 1, expires => 103.0);
+    advance(100.25);
+    $HTTP[0]->refuse($GLOBAL->(1));                      # queued again, due about 101.25
+    $Q::mbNextAt = 104;                                  # something pushed the queue out
+    advance(110);
+    is(scalar @HTTP, 1, 'a retry past its expiry is not re-sent');
+    is(scalar @err, 1, '...and the caller is answered, once');
+    # No expiry: nothing about a job changes.
+    reset_all();
+    Q::_mbGet("${PUB}slow", sub {}, sub {});
+    Q::_mbGet("${PUB}late", sub {}, sub {});
+    advance(200);
+    $HTTP[0]->answer;
+    ok(scalar(grep { $_->{url} =~ /late/ } @HTTP), 'a job with no expiry waits however long');
+
+    # The connection check's back-off text reads the BACK-OFF, not the queue's wait.
+    ok(scalar($SRC =~ /^sub mbBackoffWait \{ _mbWait\(\) \}/m), 'API::mbBackoffWait is the back-off alone (mbQueueWait also counts a retry wait)');
 
     # (f) The watchdog already answered the caller: a late refusal starts nothing.
     reset_all(); @err = ();
