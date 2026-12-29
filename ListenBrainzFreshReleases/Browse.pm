@@ -145,9 +145,10 @@ my %BUILDING_TIMER;
 # new bookkeeping — $owns stops meaning "did I take it" and starts meaning "which one
 # did I take", which is the thing that actually has to be true to release it.
 #
-# REACHABLE, not theoretical: _resolveTrending takes its flag BEFORE a 30s follower
+# REACHABLE, not theoretical: _resolveTrending takes its flag BEFORE a follower
 # fan-out and a metadata fill, then runs a resolve bounded at PLAYLIST_RESOLVE_TIMEOUT
-# (150s) — 30+150 is already past 180 before the network is counted. The playlist warm
+# (150s). It asks for more time once it knows how many people there are
+# (_buildingExtend), but that is an estimate, not a guarantee. The playlist warm
 # at the other end of this file takes its flag immediately before the resolve, so for
 # THAT caller the comment claiming "PLAYLIST_RESOLVE_TIMEOUT is deliberately under
 # BUILDING_MAX, so the normal path always releases first" does hold. It was read as a
@@ -158,19 +159,26 @@ sub _buildingStart {
     my $key   = $_[0] // '';
     my $token = ++$BUILDING_SEQ;
     $BUILDING{$key} = $token;
+    _buildingArm($key, $token, BUILDING_MAX);
+    return $token;
+}
+
+# Start (or restart) the timer that frees a build's flag after $secs seconds.
+sub _buildingArm {
+    my ($key, $token, $secs) = @_;
     eval {
         Slim::Utils::Timers::killSpecific($BUILDING_TIMER{$key}) if $BUILDING_TIMER{$key};
-        $BUILDING_TIMER{$key} = Slim::Utils::Timers::setTimer(undef, time() + BUILDING_MAX, sub {
+        $BUILDING_TIMER{$key} = Slim::Utils::Timers::setTimer(undef, time() + $secs, sub {
             # Only free OUR flag: a later pass may already hold this key.
             return unless ($BUILDING{$key} // 0) == $token;
             delete $BUILDING{$key};
             delete $BUILDING_TIMER{$key};
-            $log->warn("build flag '$key' expired after " . BUILDING_MAX . "s without a release"
+            $log->warn("build flag '$key' expired after ${secs}s without a release"
                      . " — freeing it so the view can rebuild");
         });
         1;
     };
-    return $token;
+    return;
 }
 sub _buildingEnd {
     my ($key, $token) = @_;
@@ -183,6 +191,15 @@ sub _buildingEnd {
     return;
 }
 sub _isBuilding    { return $BUILDING{ $_[0] // '' } ? 1 : 0 }
+
+# Give a running build $secs more seconds from now before its flag expires. For the
+# People You Follow builds, whose length depends on how many people there are.
+sub _buildingExtend {
+    my ($key, $token, $secs) = @_;
+    return unless $token && ($BUILDING{$key} // 0) == $token;
+    _buildingArm($key, $token, $secs);
+    return;
+}
 
 
 # How long to remember a streaming-match result before searching again.
@@ -387,17 +404,11 @@ use constant TREND_MAP_CAP       => 250;   # map only the top-breadth recordings
                                            # of distinct one-off plays can't trigger dozens of metadata calls
 use constant TREND_RESOLVE_CONC  => 10;    # streaming-resolve parallelism for trending (> the playlist
                                            # default; the cold build's dominant cost is the per-track search)
-use constant FOLLOWER_FANOUT     => 10;    # concurrent per-follower stat fetches.
-                                           # THIS USED TO SAY "the LB stats endpoint is cheap — safe to
-                                           # parallelise more than the streaming resolve". Cheap is not the
-                                           # same as EXEMPT: measured 2026-08-22, three builds running at
-                                           # this concurrency put 30 requests in flight at once and every
-                                           # one of 39 came back 429. The endpoint shares ListenBrainz's
-                                           # ~30-per-10s budget like everything else. What makes 10 safe
-                                           # now is the serialised chain in _warmTrending plus the shared
-                                           # backoff in API::_getUserStats — not the endpoint being special.
+use constant FOLLOWER_FANOUT     => 10;    # follower requests handed to the ListenBrainz queue at once
+                                           # (API::_lbGet sends them one per second)
 use constant FOLLOWER_MAX        => 250;   # cap the fan-out (and bound the async pump depth)
-use constant FANOUT_DEADLINE     => 30;    # proceed with partial data if the fan-out drags (never hang the browse)
+use constant FANOUT_DEADLINE     => 30;    # go on with partial data if the followers take longer than this ...
+use constant FANOUT_PER_PERSON   => 4;     # ... plus this many seconds for each of them
 use constant FOLLOWER_STALE_DAYS => 183;   # drop followers with no listen in ~6 months from the trending builds —
                                            # a user who quit the service keeps seeding This Year with old plays
                                            # otherwise (week/month self-clean; the year window doesn't)
@@ -474,6 +485,10 @@ use constant MENU_BLOCK    => IMG_BASE . 'lbf-block_MTL_icon_block.png';
 # always /<Skin>/plugins/listenbrainzfreshreleases/index.html, so this resolves to
 # /<Skin>/plugins/ListenBrainzFreshReleases/settings.html in whichever skin is open.
 use constant WEB_SETTINGS_LINK => '../ListenBrainzFreshReleases/settings.html';
+# The settings page as Material must link it. Material looks for "server/basic.html" in the
+# address and then shows the page as it does from its own Server settings, Save included.
+# After a # it never reaches LMS, whose optional CSRF protection can refuse a settings address with a ?.
+use constant MATERIAL_SETTINGS_LINK => '/material/plugins/ListenBrainzFreshReleases/settings.html#server/basic.html';
 # Per-view release-family toggle: ONE cycling row whose icon reflects the CURRENT
 # family — an album disc while showing Albums, a music note while showing Singles &
 # EPs. The _MTL_icon_<name> filenames make Material render its own themed
@@ -503,10 +518,8 @@ use constant GENRE_WARM_MAX => 600;
 # for the whole feed, and the entries then hold for 30 days.
 #
 # 4000 is a HEADROOM BOUND, not a target — it exists so a pathological feed can
-# never turn the warm into an unbounded loop. The real pacing is in
-# API::getReleaseGroupMetadata, which honours ListenBrainz's rate limit (30 per
-# ~10s window, measured); without that a 66-batch burst 429s halfway through and
-# looks exactly like the bug this widening fixes.
+# never turn the warm into an unbounded loop. The pacing is the ListenBrainz queue's
+# (API::_lbGet, one request per second), so 66 batches take a little over a minute.
 use constant GENRE_WARM_ALL => 4000;
 
 # Marker key inside the shared per-render $meta map, set only when the bulk
@@ -740,7 +753,9 @@ sub topLevel {
 
     my @settings = ({
         name => cstring($client, 'PLUGIN_LBF_SETTINGS'), type => 'link',
-        weblink => ($isWeb ? WEB_SETTINGS_LINK : '/plugins/ListenBrainzFreshReleases/settings.html'),
+        weblink => $isWeb ? WEB_SETTINGS_LINK
+                 : $useH  ? MATERIAL_SETTINGS_LINK
+                 :          '/plugins/ListenBrainzFreshReleases/settings.html',
         image => MENU_COG,
     });
     # Diagnostics: list the playlist tracks that didn't resolve to any service, so a
@@ -965,6 +980,15 @@ sub _stashSummary {
     eval { $cache->set('lbf:summary:' . $which, \%sum, 25 * 3600); 1 };
 }
 
+# The row shown when a ListenBrainz request failed. It says "busy" only when that was
+# the reason: ListenBrainz kept sending its browser check, or refused us for asking
+# too often.
+sub _fetchErrorRow {
+    my ($client, $error) = @_;
+    my $busy = ($error // '') =~ /^(?:ListenBrainz is busy|429\b)/;
+    return { name => cstring($client, $busy ? 'PLUGIN_LBF_BUSY' : 'PLUGIN_LBF_ERROR'), type => 'text' };
+}
+
 # ---------------------------------------------------------------------------
 # Fetch For You — applies For You prefs
 # ---------------------------------------------------------------------------
@@ -983,7 +1007,7 @@ sub fetchForYou {
     # Once the LB releases are in hand, fetch the (opt-in) MuSpy releases, merge,
     # and render. MuSpy is best-effort — getMuSpyReleases always resolves onDone
     # (empty when unconfigured/unreachable), so this never blanks the feed. On an
-    # LB failure we still run this with an empty LB list ($lbFailed set), so a
+    # LB failure we still run this with an empty LB list ($lbFailed = the error), so a
     # MuSpy-configured user keeps their releases through an LB outage; only when
     # BOTH yield nothing do we surface the error tile.
     my $render = sub {
@@ -1004,7 +1028,7 @@ sub fetchForYou {
                 # (proven for Playlists in 0.9.24 — forces a re-fetch on each open so the
                 # weekly rollover shows immediately rather than a stale cached copy).
                 if ($lbFailed && !@$releases) {
-                    $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+                    $callback->({ items => [ _fetchErrorRow($client, $lbFailed) ], cachetime => 0 });
                     return;
                 }
                 # Options section (Material header + rows) at the top: the sort
@@ -1054,8 +1078,9 @@ sub fetchForYou {
         sort    => 'release_date',
         onDone  => sub { $render->(shift, 0) },
         onError => sub {
-            $log->error("For You fetch error: " . (shift // ''));
-            $render->([], 1);
+            my $error = shift || 'Unknown error';
+            $log->error("For You fetch error: $error");
+            $render->([], $error);
         },
     );
 }
@@ -1175,8 +1200,9 @@ sub fetchAll {
             $callback->({ items => [ _refreshItem($client, 'all'), @{ _buildAllLanding($releases, $client, $headers, $isWeb) } ], cachetime => 0 });
         },
         onError => sub {
-            $log->error("All releases fetch error: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("All releases fetch error: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
     );
 }
@@ -1274,8 +1300,9 @@ sub fetchPlaylists {
             });
         },
         onError => sub {
-            $log->error("Playlists fetch error: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("Playlists fetch error: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
     );
 }
@@ -1439,12 +1466,14 @@ sub resolvePlaylist {
                     . ($timedOut ? " (WATCHDOG cut the pass — short TTL, will re-resolve)" : ""));
                 $callback->(_playlistResult($client, $payload, $title));
             }, undef, 0, timeout => PLAYLIST_RESOLVE_TIMEOUT);
-            });
+            }, front => 1);
         },
         sub {
-            $log->error("Playlist resolve error: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }] });
+            my $error = shift // '';
+            $log->error("Playlist resolve error: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ] });
         },
+        front => 1,
     );
 }
 
@@ -1568,8 +1597,9 @@ sub resolveFollowFeed {
             _resolveFollow($client, $store, $callback, 0, $feat, undef, _webSkin($args));
         },
         onError => sub {
-            $log->error("Follow feed resolve error: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("Follow feed resolve error: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
     );
 }
@@ -1656,7 +1686,7 @@ sub _resolveFollow {
         # all — so cutting the pass at 45s saves nobody time and only files an
         # unfinished answer.
     }, 'exclude', $force, timeout => PLAYLIST_RESOLVE_TIMEOUT, paced => $warm);
-    });
+    }, front => !$warm);
 }
 
 # Enrich track hashes IN PLACE with their release `year` (from the recording
@@ -1669,7 +1699,7 @@ sub _resolveFollow {
 # pools) stay untouched. Always calls $onDone (even on no-op / fetch failure)
 # so the caller's flow continues.
 sub _enrichYears {
-    my ($tracks, $onDone) = @_;
+    my ($tracks, $onDone, %opt) = @_;   # front => 1: a page is waiting
     my $finish = sub {
         $_->{year} //= '' for @$tracks;   # open the year gate for this list
         $onDone->();
@@ -1693,7 +1723,7 @@ sub _enrichYears {
             }
         }
         $finish->();
-    });   # getRecordingMetadata is onDone-always (best-effort enrichment)
+    }, front => $opt{front});   # getRecordingMetadata is onDone-always (best-effort enrichment)
 }
 
 # Build the follow browse level: the owned-excluded matched tracks, newest-first, with a
@@ -1949,6 +1979,9 @@ sub _warmFollow {
 # username only. See tools/fetch_trending.py for the same algorithm, live.
 # ===========================================================================
 
+# How long asking about $n followers may take, in seconds.
+sub _fanDeadline { return FANOUT_DEADLINE + FANOUT_PER_PERSON * $_[0] }
+
 # Bounded-concurrency async fan-out over followers: $fetch->($user, $cb) per user
 # (each $cb->($rows)); when all are in, $onAll->({ user => rows }). Per-user stats
 # are cached, so a warm-populated run may call back synchronously — the followers
@@ -1982,9 +2015,10 @@ sub _fanFollowers {
         undef $pump;       # the pump calls itself through this variable (see _resolveTracks)
         $onAll->(\%result, $cut);
     };
-    $watchdog = Slim::Utils::Timers::setTimer(undef, time() + FANOUT_DEADLINE, sub {
+    my $deadline = _fanDeadline($total);
+    $watchdog = Slim::Utils::Timers::setTimer(undef, time() + $deadline, sub {
         $cut = 1;
-        $log->info("follower fan-out hit the " . FANOUT_DEADLINE . "s deadline with "
+        $log->info("follower fan-out hit the ${deadline}s deadline with "
                  . scalar(keys %result) . "/$total collected — result is partial");
         $finish->();
     });
@@ -2339,20 +2373,11 @@ sub _resolveTrending {
             @$followers = @{ $followers }[0 .. FOLLOWER_MAX - 1] if @$followers > FOLLOWER_MAX;
             unless (@$followers) { $empty->("not following anyone", 1); return; }
             _dbg("trending timing: following " . scalar(@$followers) . " in " . $dt->() . "ms");
+            _buildingExtend($bkey, $owns, 2 * _fanDeadline(scalar @$followers) + BUILDING_MAX);
 
             _activeFollowers($followers, sub {
             $followers = shift;
             unless (@$followers) { $empty->("no active followed users", 1); return; }
-
-            # THE RECORDING LOOKUP'S WAIT WINDOW. The map and $fillMeta below may wait out
-            # ListenBrainz's rate limit (API::getRecordingMetadata wait_until), but only
-            # until the moment this fan-out's own FANOUT_DEADLINE would fire: the same
-            # `time() + FANOUT_DEADLINE` _fanFollowers arms. Every wait ends inside time the
-            # fan-out is already allowed, so the longest this build can run is unchanged,
-            # and so is what the building flag (BUILDING_MAX), the resolve after it and the
-            # warm chain behind it can see. A fan-out that used its whole 30 s leaves no
-            # window, and the lookup then behaves exactly as it did without one.
-            my $mapBy = time() + FANOUT_DEADLINE;
 
             _fanFollowers($followers,
                 sub {
@@ -2476,7 +2501,7 @@ sub _resolveTrending {
                                 }
                                 _dbg("trending timing: candidate metadata fill (" . scalar(@need) . ") in " . $dt->() . "ms");
                                 $next->();
-                            }, wait_until => $mapBy);   # onDone-always; the map's window, see $mapBy
+                            });   # onDone-always
                         };
 
                         # LAST year fallback: candidates from UNMAPPED listens have no
@@ -2542,8 +2567,7 @@ sub _resolveTrending {
                         $fillMeta->($fillDates);
                     };
 
-                    @mbids ? Plugins::ListenBrainzFreshReleases::API->getRecordingMetadata(\@mbids, $afterMap,
-                                                                       wait_until => $mapBy)
+                    @mbids ? Plugins::ListenBrainzFreshReleases::API->getRecordingMetadata(\@mbids, $afterMap)
                            : $afterMap->({});
                 });
             }, $force);   # _activeFollowers — stale-follower filter
@@ -2748,6 +2772,7 @@ sub _buildAlbumsData {
             @$followers = @{ $followers }[0 .. FOLLOWER_MAX - 1] if @$followers > FOLLOWER_MAX;
             unless (@$followers) { $onDone->([]); return; }
             _dbg("albums ($range) timing: following " . scalar(@$followers) . " in " . $dt->() . "ms");
+            _buildingExtend($bkey, $owns, 2 * _fanDeadline(scalar @$followers) + BUILDING_MAX);
 
             _activeFollowers($followers, sub {
             $followers = shift;
@@ -3416,8 +3441,9 @@ sub fetchUnmatchedPlaylists {
             else { $finish->(); }
         },
         onError => sub {
-            $log->error("Unmatched: playlist list fetch failed: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("Unmatched: playlist list fetch failed: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
     );
 }
@@ -3474,9 +3500,11 @@ sub showUnmatched {
             }, $libMode);
         },
         sub {
-            $log->error("Unmatched: playlist tracks fetch failed: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("Unmatched: playlist tracks fetch failed: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
+        front => 1,
     );
 }
 
@@ -3506,8 +3534,9 @@ sub showUnmatchedFollow {
             }, 'exclude');
         },
         onError => sub {
-            $log->error("Unmatched: follow fetch failed: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("Unmatched: follow fetch failed: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
     );
 }
@@ -5319,7 +5348,7 @@ sub warmCache {
                         # back. HERE the flag is taken immediately before the resolve, so
                         # PLAYLIST_RESOLVE_TIMEOUT (150s) keeps this path under that and it
                         # releases first. That is a fact about THIS call site, not the file:
-                        # _resolveTrending takes its flag before a 30s fan-out and can outrun
+                        # _resolveTrending takes its flag before the follower fan-out and can outrun
                         # it, which is why the release is token-checked (_buildingStart).
                         my $bkey = "playlist:$pl->{mbid}";
                         my $owns = _isBuilding($bkey) ? 0 : _buildingStart($bkey);
@@ -7592,6 +7621,7 @@ sub _releaseDetail {
                 $pending--;
                 $finish->();
             },
+            front => 1,
         );
     }
 

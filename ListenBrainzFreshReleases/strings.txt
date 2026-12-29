@@ -50,7 +50,7 @@ PLUGIN_LBF_TOKEN
 	EN	User Token (optional)
 
 PLUGIN_LBF_TOKEN_HINT
-	EN	Optional. Everything works with just your username. A token only adds the "Recommended" list under People You Follow, which reads your private ListenBrainz feed. Found at listenbrainz.org/settings/
+	EN	Optional. A token adds the "Recommended" list under People You Follow, and lets the ListenBrainz Radio mixer in Don't Stop The Music follow the artist you are playing. Found at listenbrainz.org/settings/
 
 PLUGIN_LBF_TOKEN_VALID
 	EN	ListenBrainz token validated successfully.
@@ -74,7 +74,7 @@ PLUGIN_LBF_DIAG_RUN
 	EN	Run connection check
 
 PLUGIN_LBF_DIAG_DESC
-	EN	Tests, from this server, every service the plugin depends on: ListenBrainz and ListenBrainz Labs, MusicBrainz (or your mirror) and its search index, the LMS-community API, the Cover Art Archive, Last.fm, and MuSpy if you have configured it. It checks your saved settings, so save the page first if you have just edited a field. The result is also written to the server log.
+	EN	Tests, from this server, every service the plugin depends on: ListenBrainz and LB Radio, MusicBrainz (or your mirror) and its search index, the LMS-community API, the Cover Art Archive, Last.fm, and MuSpy if you have configured it. It checks your saved settings, so save the page first if you have just edited a field. The result is also written to the server log.
 
 PLUGIN_LBF_DIAG_RUNNING
 	EN	Checking...
@@ -297,6 +297,9 @@ PLUGIN_LBF_NO_RESULTS
 
 PLUGIN_LBF_ERROR
 	EN	Error fetching releases
+
+PLUGIN_LBF_BUSY
+	EN	ListenBrainz is busy, try again shortly
 
 PLUGIN_LBF_ARTIST
 	EN	Artist

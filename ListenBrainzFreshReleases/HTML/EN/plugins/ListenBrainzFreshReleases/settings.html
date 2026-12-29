@@ -184,6 +184,11 @@
 
 </div>
 
+[%# Our own Save button, shown by showOwnSave() only when the skin gives none. %]
+<div id="lbf_save" style="display:none;position:sticky;bottom:0;padding:8px 5px;background:#404040;text-align:right;">
+<button type="button" id="lbf_save_button">[% 'SAVE_SETTINGS' | string %]</button>
+</div>
+
 [%# Connectivity check. Every probe runs ON THE LMS SERVER (Diag.pm) and this page %]
 [%# only calls ["lbf","diag"] over /jsonrpc.js, which is SAME-ORIGIN — so no CORS, %]
 [%# no reverse-proxy connect-src CSP, and no ad-blocker sits between the check and %]
@@ -355,7 +360,18 @@
         }
     }
 
+    // LMS's Default skin keeps its Apply button in the settings window around this page.
+    // Our Settings row opens the page without that window, so show our own button then.
+    function showOwnSave() {
+        var box = el('lbf_save'), around = null;
+        try { around = window.parent !== window && window.parent.Settings; } catch (err) { /* a frame we may not read */ }
+        if (!box || around || el('saveSettings')) { return; }
+        el('lbf_save_button').addEventListener('click', function() { el('settingsForm').submit(); });
+        box.style.display = 'block';
+    }
+
     function init() {
+        showOwnSave();
         var b = el('lbf_diag_run');
         if (b) { b.addEventListener('click', run); }
         var c = el('lbf_diag_copy');
