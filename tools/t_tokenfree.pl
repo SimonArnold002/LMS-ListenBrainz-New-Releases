@@ -28,11 +28,13 @@
 # actually does, not about how its source reads. Section 4 is a source-level check of
 # the four follow-feed gates, for the same reason 0.9.145's call-site section is:
 # there is no return value to inspect when the point is that a sub was NOT reached.
+# Section 6 is behavioural again: the Settings token check, through the same stub.
 #
 # ANTI-TEST: point LBF_API / LBF_BROWSE at mutated copies.
 #   - restore `unless ($username && $token)` in API.pm  -> section 1 goes red
 #   - make the Authorization header unconditional       -> section 3 goes red
 #   - drop the `if $token` from Browse.pm's _followTile -> section 4 goes red
+#   - put the token back in validateToken's url         -> section 6 goes red
 
 use strict;
 use warnings;
@@ -304,6 +306,28 @@ print "\n5. no user-facing string still demands a token\n";
     my ($hint) = $s =~ /PLUGIN_LBF_TOKEN_HINT\n\tEN\t([^\n]*)/;
     ok(scalar(defined $hint && $hint =~ /optional/i),
        'the token hint describes the field as optional');
+}
+
+print "\n6. the token CHECK sends the token as a header, never in a URL\n";
+{
+    # LMS core logs a failed request's URI at WARN ("Failed to connect to $uri"), so a
+    # token in the query string was a token in server.log. The token below has
+    # characters a URL would have had to escape, so a url-building mutation cannot hide.
+    local @REQUESTS = ();
+    my $tok = 'ZZsekrit/en+with=odd&chars';
+    $api->validateToken($tok, sub {}, sub {});
+    my $req = $REQUESTS[0];
+
+    ok(scalar(@REQUESTS) == 1, 'the check makes exactly one request');
+    ok($req && $req->{url} eq 'https://api.listenbrainz.org/1/validate-token',
+       'it goes to the bare validate-token url');
+    ok($req && index($req->{url}, 'ZZsekrit') < 0 && $req->{url} !~ /[?&=]/,
+       'the url carries no token and no query string');
+    ok($req && (auth_header_of($req) // '') eq "Token $tok",
+       'the token travels in the Authorization header, verbatim');
+    my @hdrs = $req ? @{ $req->{headers} } : ();
+    ok(scalar(grep { defined $_ && $_ eq 'Accept' } @hdrs),
+       'the Accept header is still sent');
 }
 
 printf "\n%d passed, %d failed\n", $pass, $fail;

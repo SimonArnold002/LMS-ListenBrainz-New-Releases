@@ -145,9 +145,10 @@ my %BUILDING_TIMER;
 # new bookkeeping — $owns stops meaning "did I take it" and starts meaning "which one
 # did I take", which is the thing that actually has to be true to release it.
 #
-# REACHABLE, not theoretical: _resolveTrending takes its flag BEFORE a 30s follower
+# REACHABLE, not theoretical: _resolveTrending takes its flag BEFORE a follower
 # fan-out and a metadata fill, then runs a resolve bounded at PLAYLIST_RESOLVE_TIMEOUT
-# (150s) — 30+150 is already past 180 before the network is counted. The playlist warm
+# (150s). It asks for more time once it knows how many people there are
+# (_buildingExtend), but that is an estimate, not a guarantee. The playlist warm
 # at the other end of this file takes its flag immediately before the resolve, so for
 # THAT caller the comment claiming "PLAYLIST_RESOLVE_TIMEOUT is deliberately under
 # BUILDING_MAX, so the normal path always releases first" does hold. It was read as a
@@ -158,19 +159,26 @@ sub _buildingStart {
     my $key   = $_[0] // '';
     my $token = ++$BUILDING_SEQ;
     $BUILDING{$key} = $token;
+    _buildingArm($key, $token, BUILDING_MAX);
+    return $token;
+}
+
+# Start (or restart) the timer that frees a build's flag after $secs seconds.
+sub _buildingArm {
+    my ($key, $token, $secs) = @_;
     eval {
         Slim::Utils::Timers::killSpecific($BUILDING_TIMER{$key}) if $BUILDING_TIMER{$key};
-        $BUILDING_TIMER{$key} = Slim::Utils::Timers::setTimer(undef, time() + BUILDING_MAX, sub {
+        $BUILDING_TIMER{$key} = Slim::Utils::Timers::setTimer(undef, time() + $secs, sub {
             # Only free OUR flag: a later pass may already hold this key.
             return unless ($BUILDING{$key} // 0) == $token;
             delete $BUILDING{$key};
             delete $BUILDING_TIMER{$key};
-            $log->warn("build flag '$key' expired after " . BUILDING_MAX . "s without a release"
+            $log->warn("build flag '$key' expired after ${secs}s without a release"
                      . " — freeing it so the view can rebuild");
         });
         1;
     };
-    return $token;
+    return;
 }
 sub _buildingEnd {
     my ($key, $token) = @_;
@@ -183,6 +191,15 @@ sub _buildingEnd {
     return;
 }
 sub _isBuilding    { return $BUILDING{ $_[0] // '' } ? 1 : 0 }
+
+# Give a running build $secs more seconds from now before its flag expires. For the
+# People You Follow builds, whose length depends on how many people there are.
+sub _buildingExtend {
+    my ($key, $token, $secs) = @_;
+    return unless $token && ($BUILDING{$key} // 0) == $token;
+    _buildingArm($key, $token, $secs);
+    return;
+}
 
 
 # How long to remember a streaming-match result before searching again.
@@ -206,6 +223,11 @@ use constant STREAM_NOMATCH_TTL => 1 * 86400;
 # Per-service streaming-search timeout: a slow/hung service is treated as "no
 # match" after this so it can't hold up the (parallel) lookup.
 use constant STREAM_SVC_TIMEOUT => 8;
+# Most names of a joint credit the second streaming pass searches one by one
+# (_findPlayable's @parts). NOT getReleaseGroupByName's cap: that one keeps 3 TERMS
+# counting the full credit (so 2 names); this counts NAMES only, the credit is sent
+# beside them. "A & B & C & D": 2 names there, 3 here.
+use constant CREDIT_PARTS_MAX => 3;
 # Cap on streaming matches shown — a generic single-word album ("Prism") can
 # prefix-match dozens of unrelated albums on a service (one search returned 48);
 # bound the detail page so it stays fast and sane.
@@ -382,17 +404,11 @@ use constant TREND_MAP_CAP       => 250;   # map only the top-breadth recordings
                                            # of distinct one-off plays can't trigger dozens of metadata calls
 use constant TREND_RESOLVE_CONC  => 10;    # streaming-resolve parallelism for trending (> the playlist
                                            # default; the cold build's dominant cost is the per-track search)
-use constant FOLLOWER_FANOUT     => 10;    # concurrent per-follower stat fetches.
-                                           # THIS USED TO SAY "the LB stats endpoint is cheap — safe to
-                                           # parallelise more than the streaming resolve". Cheap is not the
-                                           # same as EXEMPT: measured 2026-08-22, three builds running at
-                                           # this concurrency put 30 requests in flight at once and every
-                                           # one of 39 came back 429. The endpoint shares ListenBrainz's
-                                           # ~30-per-10s budget like everything else. What makes 10 safe
-                                           # now is the serialised chain in _warmTrending plus the shared
-                                           # backoff in API::_getUserStats — not the endpoint being special.
+use constant FOLLOWER_FANOUT     => 10;    # follower requests handed to the ListenBrainz queue at once
+                                           # (API::_lbGet sends them one per second)
 use constant FOLLOWER_MAX        => 250;   # cap the fan-out (and bound the async pump depth)
-use constant FANOUT_DEADLINE     => 30;    # proceed with partial data if the fan-out drags (never hang the browse)
+use constant FANOUT_DEADLINE     => 30;    # go on with partial data if the followers take longer than this ...
+use constant FANOUT_PER_PERSON   => 4;     # ... plus this many seconds for each of them
 use constant FOLLOWER_STALE_DAYS => 183;   # drop followers with no listen in ~6 months from the trending builds —
                                            # a user who quit the service keeps seeding This Year with old plays
                                            # otherwise (week/month self-clean; the year window doesn't)
@@ -469,6 +485,10 @@ use constant MENU_BLOCK    => IMG_BASE . 'lbf-block_MTL_icon_block.png';
 # always /<Skin>/plugins/listenbrainzfreshreleases/index.html, so this resolves to
 # /<Skin>/plugins/ListenBrainzFreshReleases/settings.html in whichever skin is open.
 use constant WEB_SETTINGS_LINK => '../ListenBrainzFreshReleases/settings.html';
+# The settings page as Material must link it. Material looks for "server/basic.html" in the
+# address and then shows the page as it does from its own Server settings, Save included.
+# After a # it never reaches LMS, whose optional CSRF protection can refuse a settings address with a ?.
+use constant MATERIAL_SETTINGS_LINK => '/material/plugins/ListenBrainzFreshReleases/settings.html#server/basic.html';
 # Per-view release-family toggle: ONE cycling row whose icon reflects the CURRENT
 # family — an album disc while showing Albums, a music note while showing Singles &
 # EPs. The _MTL_icon_<name> filenames make Material render its own themed
@@ -498,10 +518,8 @@ use constant GENRE_WARM_MAX => 600;
 # for the whole feed, and the entries then hold for 30 days.
 #
 # 4000 is a HEADROOM BOUND, not a target — it exists so a pathological feed can
-# never turn the warm into an unbounded loop. The real pacing is in
-# API::getReleaseGroupMetadata, which honours ListenBrainz's rate limit (30 per
-# ~10s window, measured); without that a 66-batch burst 429s halfway through and
-# looks exactly like the bug this widening fixes.
+# never turn the warm into an unbounded loop. The pacing is the ListenBrainz queue's
+# (API::_lbGet, one request per second), so 66 batches take a little over a minute.
 use constant GENRE_WARM_ALL => 4000;
 
 # Marker key inside the shared per-render $meta map, set only when the bulk
@@ -735,7 +753,9 @@ sub topLevel {
 
     my @settings = ({
         name => cstring($client, 'PLUGIN_LBF_SETTINGS'), type => 'link',
-        weblink => ($isWeb ? WEB_SETTINGS_LINK : '/plugins/ListenBrainzFreshReleases/settings.html'),
+        weblink => $isWeb ? WEB_SETTINGS_LINK
+                 : $useH  ? MATERIAL_SETTINGS_LINK
+                 :          '/plugins/ListenBrainzFreshReleases/settings.html',
         image => MENU_COG,
     });
     # Diagnostics: list the playlist tracks that didn't resolve to any service, so a
@@ -960,6 +980,15 @@ sub _stashSummary {
     eval { $cache->set('lbf:summary:' . $which, \%sum, 25 * 3600); 1 };
 }
 
+# The row shown when a ListenBrainz request failed. It says "busy" only when that was
+# the reason: ListenBrainz kept sending its browser check, or refused us for asking
+# too often.
+sub _fetchErrorRow {
+    my ($client, $error) = @_;
+    my $busy = ($error // '') =~ /^(?:ListenBrainz is busy|429\b)/;
+    return { name => cstring($client, $busy ? 'PLUGIN_LBF_BUSY' : 'PLUGIN_LBF_ERROR'), type => 'text' };
+}
+
 # ---------------------------------------------------------------------------
 # Fetch For You — applies For You prefs
 # ---------------------------------------------------------------------------
@@ -978,7 +1007,7 @@ sub fetchForYou {
     # Once the LB releases are in hand, fetch the (opt-in) MuSpy releases, merge,
     # and render. MuSpy is best-effort — getMuSpyReleases always resolves onDone
     # (empty when unconfigured/unreachable), so this never blanks the feed. On an
-    # LB failure we still run this with an empty LB list ($lbFailed set), so a
+    # LB failure we still run this with an empty LB list ($lbFailed = the error), so a
     # MuSpy-configured user keeps their releases through an LB outage; only when
     # BOTH yield nothing do we surface the error tile.
     my $render = sub {
@@ -999,7 +1028,7 @@ sub fetchForYou {
                 # (proven for Playlists in 0.9.24 — forces a re-fetch on each open so the
                 # weekly rollover shows immediately rather than a stale cached copy).
                 if ($lbFailed && !@$releases) {
-                    $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+                    $callback->({ items => [ _fetchErrorRow($client, $lbFailed) ], cachetime => 0 });
                     return;
                 }
                 # Options section (Material header + rows) at the top: the sort
@@ -1049,8 +1078,9 @@ sub fetchForYou {
         sort    => 'release_date',
         onDone  => sub { $render->(shift, 0) },
         onError => sub {
-            $log->error("For You fetch error: " . (shift // ''));
-            $render->([], 1);
+            my $error = shift || 'Unknown error';
+            $log->error("For You fetch error: $error");
+            $render->([], $error);
         },
     );
 }
@@ -1170,8 +1200,9 @@ sub fetchAll {
             $callback->({ items => [ _refreshItem($client, 'all'), @{ _buildAllLanding($releases, $client, $headers, $isWeb) } ], cachetime => 0 });
         },
         onError => sub {
-            $log->error("All releases fetch error: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("All releases fetch error: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
     );
 }
@@ -1269,8 +1300,9 @@ sub fetchPlaylists {
             });
         },
         onError => sub {
-            $log->error("Playlists fetch error: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("Playlists fetch error: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
     );
 }
@@ -1434,12 +1466,14 @@ sub resolvePlaylist {
                     . ($timedOut ? " (WATCHDOG cut the pass — short TTL, will re-resolve)" : ""));
                 $callback->(_playlistResult($client, $payload, $title));
             }, undef, 0, timeout => PLAYLIST_RESOLVE_TIMEOUT);
-            });
+            }, front => 1);
         },
         sub {
-            $log->error("Playlist resolve error: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }] });
+            my $error = shift // '';
+            $log->error("Playlist resolve error: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ] });
         },
+        front => 1,
     );
 }
 
@@ -1563,8 +1597,9 @@ sub resolveFollowFeed {
             _resolveFollow($client, $store, $callback, 0, $feat, undef, _webSkin($args));
         },
         onError => sub {
-            $log->error("Follow feed resolve error: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("Follow feed resolve error: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
     );
 }
@@ -1651,7 +1686,7 @@ sub _resolveFollow {
         # all — so cutting the pass at 45s saves nobody time and only files an
         # unfinished answer.
     }, 'exclude', $force, timeout => PLAYLIST_RESOLVE_TIMEOUT, paced => $warm);
-    });
+    }, front => !$warm);
 }
 
 # Enrich track hashes IN PLACE with their release `year` (from the recording
@@ -1664,7 +1699,7 @@ sub _resolveFollow {
 # pools) stay untouched. Always calls $onDone (even on no-op / fetch failure)
 # so the caller's flow continues.
 sub _enrichYears {
-    my ($tracks, $onDone) = @_;
+    my ($tracks, $onDone, %opt) = @_;   # front => 1: a page is waiting
     my $finish = sub {
         $_->{year} //= '' for @$tracks;   # open the year gate for this list
         $onDone->();
@@ -1688,7 +1723,7 @@ sub _enrichYears {
             }
         }
         $finish->();
-    });   # getRecordingMetadata is onDone-always (best-effort enrichment)
+    }, front => $opt{front});   # getRecordingMetadata is onDone-always (best-effort enrichment)
 }
 
 # Build the follow browse level: the owned-excluded matched tracks, newest-first, with a
@@ -1944,6 +1979,9 @@ sub _warmFollow {
 # username only. See tools/fetch_trending.py for the same algorithm, live.
 # ===========================================================================
 
+# How long asking about $n followers may take, in seconds.
+sub _fanDeadline { return FANOUT_DEADLINE + FANOUT_PER_PERSON * $_[0] }
+
 # Bounded-concurrency async fan-out over followers: $fetch->($user, $cb) per user
 # (each $cb->($rows)); when all are in, $onAll->({ user => rows }). Per-user stats
 # are cached, so a warm-populated run may call back synchronously — the followers
@@ -1968,21 +2006,24 @@ sub _fanFollowers {
     # this is the same reasoning applied to a PARTIAL fan-out, which looked exactly
     # like a complete one from here.
     my $cut = 0;
+    my $pump;   # declared here so $finish can let go of it (see _resolveTracks)
     my $finish = sub {
         return if $fin;
         $fin = 1;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+        undef $watchdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
+        undef $pump;       # the pump calls itself through this variable (see _resolveTracks)
         $onAll->(\%result, $cut);
     };
-    $watchdog = Slim::Utils::Timers::setTimer(undef, time() + FANOUT_DEADLINE, sub {
+    my $deadline = _fanDeadline($total);
+    $watchdog = Slim::Utils::Timers::setTimer(undef, time() + $deadline, sub {
         $cut = 1;
-        $log->info("follower fan-out hit the " . FANOUT_DEADLINE . "s deadline with "
+        $log->info("follower fan-out hit the ${deadline}s deadline with "
                  . scalar(keys %result) . "/$total collected — result is partial");
         $finish->();
     });
 
     my $pumping = 0;
-    my $pump;
     $pump = sub {
         return if $fin;
         # Re-entrancy guard: with per-user stats cached (warm run), $fetch calls back
@@ -1999,7 +2040,8 @@ sub _fanFollowers {
                 return if $fin;
                 $result{$u} = shift || [];
                 $active--; $done++;
-                ($done >= $total) ? $finish->() : $pump->();
+                if ($done >= $total) { $finish->() }
+                elsif ($pump)        { $pump->() }
             });
         }
         $pumping = 0;
@@ -2331,20 +2373,11 @@ sub _resolveTrending {
             @$followers = @{ $followers }[0 .. FOLLOWER_MAX - 1] if @$followers > FOLLOWER_MAX;
             unless (@$followers) { $empty->("not following anyone", 1); return; }
             _dbg("trending timing: following " . scalar(@$followers) . " in " . $dt->() . "ms");
+            _buildingExtend($bkey, $owns, 2 * _fanDeadline(scalar @$followers) + BUILDING_MAX);
 
             _activeFollowers($followers, sub {
             $followers = shift;
             unless (@$followers) { $empty->("no active followed users", 1); return; }
-
-            # THE RECORDING LOOKUP'S WAIT WINDOW. The map and $fillMeta below may wait out
-            # ListenBrainz's rate limit (API::getRecordingMetadata wait_until), but only
-            # until the moment this fan-out's own FANOUT_DEADLINE would fire: the same
-            # `time() + FANOUT_DEADLINE` _fanFollowers arms. Every wait ends inside time the
-            # fan-out is already allowed, so the longest this build can run is unchanged,
-            # and so is what the building flag (BUILDING_MAX), the resolve after it and the
-            # warm chain behind it can see. A fan-out that used its whole 30 s leaves no
-            # window, and the lookup then behaves exactly as it did without one.
-            my $mapBy = time() + FANOUT_DEADLINE;
 
             _fanFollowers($followers,
                 sub {
@@ -2468,7 +2501,7 @@ sub _resolveTrending {
                                 }
                                 _dbg("trending timing: candidate metadata fill (" . scalar(@need) . ") in " . $dt->() . "ms");
                                 $next->();
-                            }, wait_until => $mapBy);   # onDone-always; the map's window, see $mapBy
+                            });   # onDone-always
                         };
 
                         # LAST year fallback: candidates from UNMAPPED listens have no
@@ -2534,8 +2567,7 @@ sub _resolveTrending {
                         $fillMeta->($fillDates);
                     };
 
-                    @mbids ? Plugins::ListenBrainzFreshReleases::API->getRecordingMetadata(\@mbids, $afterMap,
-                                                                       wait_until => $mapBy)
+                    @mbids ? Plugins::ListenBrainzFreshReleases::API->getRecordingMetadata(\@mbids, $afterMap)
                            : $afterMap->({});
                 });
             }, $force);   # _activeFollowers — stale-follower filter
@@ -2740,6 +2772,7 @@ sub _buildAlbumsData {
             @$followers = @{ $followers }[0 .. FOLLOWER_MAX - 1] if @$followers > FOLLOWER_MAX;
             unless (@$followers) { $onDone->([]); return; }
             _dbg("albums ($range) timing: following " . scalar(@$followers) . " in " . $dt->() . "ms");
+            _buildingExtend($bkey, $owns, 2 * _fanDeadline(scalar @$followers) + BUILDING_MAX);
 
             _activeFollowers($followers, sub {
             $followers = shift;
@@ -2812,8 +2845,17 @@ sub _buildAlbumsData {
                         my $pumping = 0;
                         my $holding = 0;   # a paced wakeup is pending — see the track pump
                         my $gapTimer;
+                        my $pump;   # declared here so $finish can let go of it (see _resolveTracks)
+                        # Declared here so $finish stops it on EVERY ending, the watchdog's own
+                        # included: a late answer's callback holds $watchdog, and our copy kept
+                        # the fired watcher (and through its sub, this whole gate) until the
+                        # last late answer landed (code review 2026-10-23; _resolveTracks' shape).
+                        my $watchdog;
                         my $finish = sub {
                             return if $finished; $finished = 1;
+                            Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+                            undef $watchdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
+                            undef $pump;   # the pump calls itself through this variable (see _resolveTracks)
                             # A pending paced wakeup outlives the pass it belonged to unless
                             # this runs — the watchdog finishes ahead of it by construction.
                             if ($gapTimer) { Slim::Utils::Timers::killSpecific($gapTimer); $gapTimer = undef; }
@@ -2845,8 +2887,7 @@ sub _buildAlbumsData {
                         # stale-by-an-hour trending list costs nobody anything, and pushing
                         # 60 more searches into a closed quota locks the user out of their
                         # own Spotify. The 30s window means the common case never gets here.
-                        my $watchdog = Slim::Utils::Timers::setTimer(undef, time() + PLAYLIST_TIMEOUT, sub { $timedOut = 1; $finish->() });
-                        my $pump;
+                        $watchdog = Slim::Utils::Timers::setTimer(undef, time() + PLAYLIST_TIMEOUT, sub { $timedOut = 1; $finish->() });
                         $pump = sub {
                             return if $finished || $pumping;
                             $pumping = 1;
@@ -2876,8 +2917,7 @@ sub _buildAlbumsData {
                                     else    { $slots[$i] = 0; }
                                     $active--; $completed++;
                                     if ($completed >= $total || ($kept >= TRENDING_MAX && $active == 0)) {
-                                        Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
-                                        $finish->();
+                                        $finish->();   # stops the watchdog itself
                                     }
                                     elsif ($kept < TRENDING_MAX) {
                                         # THE SAME THREE-WAY THE TRACK PUMP USES, and it is the
@@ -2896,19 +2936,23 @@ sub _buildAlbumsData {
                                         # through a lockout in one turn. `_refused` rides on
                                         # the result hash for exactly this read.
                                         my $refusedNow = ref $res eq 'HASH' && $res->{_refused};
-                                        if ($warm && _spotifyBackingOff() && (!$pumping || $refusedNow)) {
+                                        # `$pump &&`: a late answer after the watchdog arms
+                                        # nothing for a gate that has ended (code review
+                                        # 2026-10-23; $finish stops one already pending).
+                                        if ($pump && $warm && _spotifyBackingOff() && (!$pumping || $refusedNow)) {
                                             $holding = 1;
                                             Slim::Utils::Timers::killSpecific($gapTimer) if $gapTimer;
                                             $gapTimer = Slim::Utils::Timers::setTimer(undef,
                                                 Time::HiRes::time() + PACED_TRACK_GAP,
-                                                sub { $gapTimer = undef; $holding = 0; $pump->() unless $finished });
+                                                sub { $gapTimer = undef; $holding = 0; $pump->() if $pump });
                                         }
                                         elsif ($pumping) {
                                             # synchronous cache hit — the loop that launched this continues
                                         }
-                                        else { $pump->(); }
+                                        elsif ($pump) { $pump->(); }   # undef once finished: a late answer
                                     }
-                                }, $a->{artist}, $a->{title}, '', $force, $a->{year}, $a->{type}, $a->{artist_mbid});
+                                }, $a->{artist}, $a->{title}, '', $force, $a->{year}, $a->{type}, $a->{artist_mbid},
+                                   $a->{credit_mbids}, $a->{release_group_mbid});
                             }
                             $pumping = 0;
                         };
@@ -3021,6 +3065,8 @@ sub _aggregateAlbums {
             # Backfill identity/art from whichever follower's row carries them.
             $alb->{release_group_mbid} ||= $r->{release_group_mbid} || '';
             $alb->{artist_mbid}        ||= $r->{artist_mbid}        || '';
+            $alb->{credit_mbids}       ||= $r->{credit_mbids}
+                if ref $r->{credit_mbids} eq 'ARRAY' && @{ $r->{credit_mbids} };
             $alb->{caa_id}             //= $r->{caa_id};
             $alb->{caa_release_mbid}   ||= $r->{caa_release_mbid}   || '';
         }
@@ -3035,6 +3081,7 @@ sub _aggregateAlbums {
         {
             release_group_mbid => $_->{release_group_mbid},
             title => $_->{title}, artist => $_->{artist}, artist_mbid => $_->{artist_mbid},
+            credit_mbids => $_->{credit_mbids},   # undef = not known (see _findPlayable)
             caa_id => $_->{caa_id}, caa_release_mbid => $_->{caa_release_mbid},
             breadth => scalar(keys %{ $_->{fol} }), plays => $_->{plays},
         }
@@ -3180,6 +3227,10 @@ sub _trendingAlbumRel {
         # still resolves to undef and the row shows the plugin icon, as before.
         caa_release_group_mbid     => $agg->{release_group_mbid},
         artist_mbids               => ($agg->{artist_mbid} ? [ $agg->{artist_mbid} ] : []),
+        # The whole credit, kept apart from artist_mbids (the blocked-artist filter
+        # reads that one); present even when undef so _creditMbids never falls back
+        # to the single primary MBID above.
+        credit_mbids               => (ref $agg->{credit_mbids} eq 'ARRAY' ? [ @{ $agg->{credit_mbids} } ] : undef),
     };
 }
 
@@ -3390,8 +3441,9 @@ sub fetchUnmatchedPlaylists {
             else { $finish->(); }
         },
         onError => sub {
-            $log->error("Unmatched: playlist list fetch failed: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("Unmatched: playlist list fetch failed: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
     );
 }
@@ -3448,9 +3500,11 @@ sub showUnmatched {
             }, $libMode);
         },
         sub {
-            $log->error("Unmatched: playlist tracks fetch failed: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("Unmatched: playlist tracks fetch failed: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
+        front => 1,
     );
 }
 
@@ -3480,8 +3534,9 @@ sub showUnmatchedFollow {
             }, 'exclude');
         },
         onError => sub {
-            $log->error("Unmatched: follow fetch failed: " . (shift // ''));
-            $callback->({ items => [{ name => cstring($client, 'PLUGIN_LBF_ERROR'), type => 'text' }], cachetime => 0 });
+            my $error = shift // '';
+            $log->error("Unmatched: follow fetch failed: $error");
+            $callback->({ items => [ _fetchErrorRow($client, $error) ], cachetime => 0 });
         },
     );
 }
@@ -3577,10 +3632,26 @@ sub _resolveTracks {
     # Set by the watchdog BEFORE it finishes the pass — see the note at the $done
     # call below for why the caller has to be able to tell the two apart.
     my $timedOut = 0;
+    # THE PUMP CALLS ITSELF THROUGH $pump, so its closure holds its own variable: a cycle
+    # Perl never collects (the 0.9.95 class), which kept every resolve's tracks, slots and
+    # $done alive for the life of the server. $finish is the one exit, so it lets go,
+    # which is why $pump is declared up here. A late answer (after the watchdog) still
+    # reaches the call sites below, so each calls the pump only `if $pump`: a no-op then,
+    # exactly as the pump's own `return if $finished` was. Undefining it while it runs (a
+    # synchronous last answer) is safe: Perl holds a running closure until it returns
+    # (code review 2026-10-22; the precedent is coverStats's `undef $step`).
+    my $pump;
+    # The one pending paced wakeup (see $pumping below). Declared up here so $finish can
+    # stop it: the watchdog can end the pass while one is pending, and the trending gate's
+    # $finish has always stopped its own (code review 2026-10-23).
+    my $gapTimer;
     my $finish = sub {
         return if $finished;
         $finished = 1;
+        undef $pump;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;   # cancel the unused watchdog
+        undef $watchdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
+        if ($gapTimer) { Slim::Utils::Timers::killSpecific($gapTimer); $gapTimer = undef; }
         # Also hand back the SOURCE tracks that didn't resolve (slot still 0/undef),
         # so the diagnostics view can list what couldn't be matched — but NOT the
         # ones dropped as already-owned ('owned' sentinel), which aren't a match gap.
@@ -3623,8 +3694,6 @@ sub _resolveTracks {
     # which is no gap at all. Only the wakeup clears it.
     my $pumping = 0;
     my $holding = 0;
-    my $gapTimer;
-    my $pump;
     $pump = sub {
         return if $finished || $pumping;
         $pumping = 1;
@@ -3693,16 +3762,18 @@ sub _resolveTracks {
                     # $deferLocal tick) burned the whole pass in one turn during a storm —
                     # every unresolved track spending a free pass on a search never sent,
                     # where pacing would have let Spotty's 2-7s lockout lapse after a few.
-                    if ($paced && _spotifyBackingOff() && (!$pumping || $refusedNow)) {
+                    # `$pump &&`: a late answer after the watchdog must not arm a wakeup
+                    # for a pass that has ended (code review 2026-10-23).
+                    if ($pump && $paced && _spotifyBackingOff() && (!$pumping || $refusedNow)) {
                         $holding = 1;
                         Slim::Utils::Timers::killSpecific($gapTimer) if $gapTimer;
                         $gapTimer = Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + PACED_TRACK_GAP,
-                            sub { $gapTimer = undef; $holding = 0; $pump->() unless $finished });
+                            sub { $gapTimer = undef; $holding = 0; $pump->() if $pump });
                     }
                     elsif ($pumping) {
                         # synchronous cache hit — the loop that launched this continues
                     }
-                    else {
+                    elsif ($pump) {   # undef once finished: a late answer starts nothing
                         $pump->();
                     }
                 }
@@ -3907,6 +3978,7 @@ sub warmFeeds {
     my $finish = sub {
         return if $fired++;
         Slim::Utils::Timers::killSpecific($wdog) if $wdog;
+        undef $wdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
         $releaseLastfm->();
         $onDone->() if ref $onDone eq 'CODE';
     };
@@ -4048,8 +4120,9 @@ sub warmFeeds {
 # could never equal); the Classic skin draws no row covers at all (Ledger §A2
 # `WEB-SKIN DIVIDERS ARE TEXTAREA`). They cost ~135 KB of disk a release and
 # served only Material 6.4.11. Simon, 2026-10-14: warm the full-size cover only.
-# Any other size a client asks is cut by the proxy on first sight — a TLS 1.2
-# download, so a short wait for that cover, not a server freeze.
+# Any other size a client asks is cut by the proxy on first sight: from the
+# unsized cover this warm cached, with no download (CoverFetch::_fromCache,
+# 1.0.54), or, when that is not cached yet, after a TLS 1.2 download.
 use constant COVER_SPECS => [''];
 
 # Covers warmed per feed per pass.
@@ -4591,7 +4664,8 @@ sub _warmReleaseDetails {
             };
             $finish->();
         }, $artist, $album, $mbid, undef, $year, $rel->{release_group_primary_type},
-           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef));
+           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef), _creditMbids($rel),
+           $rel->{release_group_mbid});
     };
     # The tracklist is cached by API::getTracklist (ListenBrainz by release group,
     # MusicBrainz for the exact release only when ListenBrainz has none), and
@@ -5074,6 +5148,14 @@ sub _coverLaunch {
             require Slim::Networking::SimpleAsyncHTTP;
             my $port = preferences('server')->get('httpport') || 9000;
 
+            # THE WARM ANNOUNCES ITSELF (1.0.53). CoverFetch holds at most HOLD_MAX device
+            # requests and answers a device early when its cover has no thumbnail; this
+            # request comes through the same proxy and looks like a device's, so it says
+            # first that the next request for this cover is the warm's, which is
+            # neither capped nor answered early (a '' here would find no proxy entry and
+            # record a 24 h miss). Not ours to fail: the request goes out either way.
+            eval { Plugins::ListenBrainzFreshReleases::CoverFetch->warmDue($path); 1 };
+
             Slim::Networking::SimpleAsyncHTTP->new(
                 sub {
                     # AN ANSWER IS NOT A COVER. The proxy answers a failed upstream
@@ -5190,6 +5272,10 @@ sub warmCache {
             my $next;
             $next = sub {
                 my $pl = shift @queue or do {
+                    # The chain calls itself through $next: let go at its one end, or the
+                    # closure and every playlist it walked live for the life of the server
+                    # (see _resolveTracks). Each step calls it once, so nothing follows.
+                    undef $next;
                     _stage('end', 'playlists', 'done', "$nPl playlist(s)", $transient);
                     _dbg("warm: playlists done");
                     # Then warm the follow feed (a no-op without a token), then the
@@ -5245,7 +5331,7 @@ sub warmCache {
                         my $have = (!$force && $cache->get($rkey)) || undef;
                         if (($have && ($have->{matched} // 0) >= ($have->{total} // 0))
                             || !$client || !@$tracks) {
-                            $next->();
+                            $next->() if $next;
                             return;
                         }
                         _dbg("warm: $pl->{mbid} cached at " . ($have->{matched} // '?')
@@ -5262,7 +5348,7 @@ sub warmCache {
                         # back. HERE the flag is taken immediately before the resolve, so
                         # PLAYLIST_RESOLVE_TIMEOUT (150s) keeps this path under that and it
                         # releases first. That is a fact about THIS call site, not the file:
-                        # _resolveTrending takes its flag before a 30s fan-out and can outrun
+                        # _resolveTrending takes its flag before the follower fan-out and can outrun
                         # it, which is why the release is token-checked (_buildingStart).
                         my $bkey = "playlist:$pl->{mbid}";
                         my $owns = _isBuilding($bkey) ? 0 : _buildingStart($bkey);
@@ -5283,11 +5369,11 @@ sub warmCache {
                                 . " ($lib library)"
                                 . ($inconclusive ? " ($inconclusive inconclusive)" : "")
                                 . ($timedOut ? " (WATCHDOG cut the pass — short TTL)" : ""));
-                            $next->();
+                            $next->() if $next;
                         }, undef, $force, timeout => PLAYLIST_RESOLVE_TIMEOUT, paced => 1);
                         });
                     },
-                    sub { $next->() },
+                    sub { $next->() if $next },
                 );
             };
             $next->();
@@ -7329,6 +7415,7 @@ sub _releaseDetail {
         return if !$force && $pending > 0;   # $force (watchdog) renders regardless
         $done = 1;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;   # cancel the unused watchdog
+        undef $watchdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
         $releaseLastfm->();
         # ONE "Genres" line, and ONE source for it: the ladder's answer, peeked out
         # of the store below. There is no second genre lookup on this page — the
@@ -7425,7 +7512,8 @@ sub _releaseDetail {
             $pending--;
             $finish->();
         }, $artist, $album, $mbid, undef, $year, $rel->{release_group_primary_type},
-           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef));
+           (ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids}[0] : undef), _creditMbids($rel),
+           $rel->{release_group_mbid});
     }
 
     # Genres — the SAME source the lists use, so the detail page can no longer
@@ -7533,6 +7621,7 @@ sub _releaseDetail {
                 $pending--;
                 $finish->();
             },
+            front => 1,
         );
     }
 
@@ -8135,8 +8224,40 @@ sub _bcMarkerKey {
 # matching album as a directly-playable node (one tap to play / add), using
 # each plugin's own search API rather than a generic search drill-down.
 my $albumDetailFlights;
+# The MBIDs of EVERY artist in a release's credit, for _findPlayable's joint-credit
+# test: `credit_mbids` where the row carries it (Trending / People You Follow, whose
+# artist_mbids holds only the primary artist, for the blocked-artist filter), else
+# the release's own artist_mbids (For You / All Releases carry the whole credit
+# there). A MuSpy row names ONE artist, the one followed, and carries that artist's
+# one MBID (API::_parseMuSpy), so it reads as one artist and its name is never split:
+# right only while its artist_credit_name is that artist's name alone, not a joint
+# credit (pinned in t_aliasmatch.pl 4c). A row with `credit_mbids` present but undef
+# answers undef: not known.
+sub _creditMbids {
+    my ($rel) = @_;
+    return undef unless ref $rel eq 'HASH';
+    return (ref $rel->{credit_mbids} eq 'ARRAY' ? $rel->{credit_mbids} : undef) if exists $rel->{credit_mbids};
+    return ref $rel->{artist_mbids} eq 'ARRAY' ? $rel->{artist_mbids} : undef;
+}
+
+# A search query in the spelling one service's search wants, by its adapter's
+# query_enc. The service plugins' URL layers differ: Qobuz escapes with
+# uri_escape_utf8 and Tidal transliterates with Text::Unidecode, both needing
+# CHARACTER strings (octets double-encode: "Sigur Rós" searched as "Sigur RÃ³s" ->
+# junk/empty results; found + fixed in the Discography plugin 2026-07-10), and Spotty
+# also escapes with uri_escape_utf8, so it is in the character camp; Deezer's
+# complex_to_query and Bandcamp want OCTETS. No query_enc = octets. The ONE copy of
+# this rule: the album search, the track search and the manual Bandcamp search all
+# call it (code review 2026-10-23; it had been written out three times).
+sub _spellQuery {
+    my ($s, $enc) = @_;
+    if (($enc || 'bytes') eq 'chars') { utf8::decode($s) unless utf8::is_utf8($s) }   # no-op if not valid UTF-8
+    else                              { utf8::encode($s) if utf8::is_utf8($s) }
+    return $s;
+}
+
 sub _findPlayable {
-    my ($client, $callback, $artist, $album, $mbid, $force, $year, $type, $artistMbid) = @_;
+    my ($client, $callback, $artist, $album, $mbid, $force, $year, $type, $artistMbid, $creditMbids, $rg) = @_;
 
     my $albumNorm  = _norm($album);
     my $artistNorm = _norm($artist);
@@ -8176,18 +8297,65 @@ sub _findPlayable {
     # normaliser turns punctuation into spaces, which mangles stylised artist names
     # ("P!nk" -> "p nk", "will.i.am" -> "will i am") so the service's own search
     # can't find them — the same bug that lost the L.U.C.K.Y track. Normalisation
-    # stays for our _albumMatches validation only. Built in BOTH spellings: the
-    # service plugins' URL layers differ — Qobuz escapes with uri_escape_utf8 and
-    # Tidal transliterates with Text::Unidecode, both needing CHARACTER strings
-    # (octets double-encode: "Sigur Rós" searched as "Sigur RÃ³s" -> junk/empty
-    # results; found + fixed in the Discography plugin 2026-07-10) — Spotty also
-    # escapes with uri_escape_utf8, so it's in the character camp — while
-    # Deezer's complex_to_query and Bandcamp want OCTETS. Each adapter's
-    # query_enc picks its spelling at the call site.
-    my $qChars     = $artist;
-    utf8::decode($qChars) unless utf8::is_utf8($qChars);   # no-op if not valid UTF-8
-    my $qBytes     = $artist;
-    utf8::encode($qBytes) if utf8::is_utf8($qBytes);
+    # stays for our _albumMatches validation only. Each adapter's query_enc picks
+    # its spelling (_spellQuery) at the call site.
+
+    # THE NAMES INSIDE A JOINT CREDIT (2026-10-16, Simon: "Andy Bell & Masal –
+    # Common Primitives" missed; "its in qobuz under each artist"). MusicBrainz
+    # credits it to two artists, Qobuz files it under each of them, and Qobuz's
+    # search for the joint string never returns it (measured live: the search
+    # answered, nothing matched, and the alias pass re-sent the same string). So on
+    # a clean miss the second pass ALSO searches each name in the credit, through
+    # THE one collab splitter (API::splitArtistCredits, as the manual Bandcamp
+    # search and getReleaseGroupByName do). Matching is unchanged: every result
+    # still faces _albumMatchesAlt against the FULL credit and the title.
+    # Not for a Various Artists credit; parts under 2 characters dropped; at most
+    # CREDIT_PARTS_MAX names (see the constant: not getReleaseGroupByName's cap).
+    #
+    # ONLY A CREDIT OF SEVERAL ARTISTS (code review 2026-10-21). The splitter reads any
+    # "&" "," "+" " x " as a join, so "Mumford & Sons", "Earth, Wind & Fire" and "Lil
+    # Nas X" came apart and each fragment was searched on every miss. MusicBrainz
+    # already says which it is: a band is ONE artist ("Blank & Jones" carries one
+    # MBID, measured on ListenBrainz's stats 2026-10-22), a collaboration is several
+    # ("Andy Bell & Masal" carries two). So $creditMbids (the credit's MBIDs, see
+    # _creditMbids) decides: exactly one = one artist, no names searched; two or more
+    # = split; none or not passed = not known, so the string split stands as before.
+    my $credited = ref $creditMbids eq 'ARRAY' ? scalar(grep { defined && length } @$creditMbids) : 0;
+    my @parts;
+    if (lc($artistMbid // '') ne VA_MBID && $credited != 1) {
+        (undef, @parts) = Plugins::ListenBrainzFreshReleases::API::splitArtistCredits($artist);
+        @parts = grep { length($_) >= 2 } @parts;
+        splice(@parts, CREDIT_PARTS_MAX) if @parts > CREDIT_PARTS_MAX;
+    }
+
+    # A NAME SEARCH'S MATCH MUST BE THE SAME SIZE AS THE RELEASE (2026-10-22, Simon:
+    # "compare the track listing given for the release to streaming, do they match").
+    # A search for one name of the credit returns that artist's whole catalogue, and
+    # the title rule cannot tell a release from an older one of the same name:
+    # _norm drops brackets, so "Stakes Is High (J Dilla remix)" (1 track, De La Soul
+    # feat. Mos Def & Truth Enola) matched De La Soul's 1996 album (18 and 41 tracks
+    # on Deezer), and Sound Rush ft. Armin van Buuren's 1-track single matched Armin's
+    # 5- and 7-track "In and Out of Love" albums. MEASURED on this week's feed (258
+    # credits with 2+ MBIDs, Deezer's public search, track counts from ListenBrainz
+    # or MusicBrainz): 186 name hits filed under one of our artists; counts in
+    # different size classes rejected 13, none of them with equal counts, where the
+    # services' type labels would have rejected 17, 5 of them the right release.
+    # Our count is the release's tracklist (API::peekTracklist, read when a name hit
+    # arrives, never fetched); theirs is the count the search result already carries
+    # (`_ctc`). Either unknown = keep, as before. The whole credit's own search is
+    # never checked: only a NAME search reaches another release of one artist.
+    my $ourSize;
+    my $sizeKeep = sub {
+        my ($items, $svc) = @_;
+        return $items unless ref $items eq 'ARRAY' && @$items;
+        $ourSize //= _sizeClass(_tracklistTotal(
+            eval { Plugins::ListenBrainzFreshReleases::API->peekTracklist($rg, $mbid) }));
+        return $items unless $ourSize;
+        my @keep = grep { my $s = _sizeClass($_->{_ctc}); !$s || $s eq $ourSize } @$items;
+        $log->info("play-via $svc: dropped " . (@$items - @keep) . " name-search match(es) of another size ($ourSize wanted)")
+            if @keep != @$items;
+        return \@keep;
+    };
 
     # Bandcamp is deliberately NOT auto-searched: its plugin search is
     # cookie-dependent / often broken AND does heavy SYNCHRONOUS response-parsing
@@ -8249,16 +8417,25 @@ sub _findPlayable {
     # service's matches (or an empty result if nothing matched) are cached.
     #
     # ONE PASS of that search. $alts is undef on the first pass and the artist's
-    # OTHER names on the alias pass (see $resolve). The pass is handed itself as
-    # $self rather than capturing its own variable, which would be a reference cycle
-    # Perl never collects (the getArtistMbidByName leak fixed in 0.9.95).
+    # OTHER names on the second pass (see $resolve), [] when only the credit's parts
+    # are searched. The pass is handed itself as $self rather than capturing its own
+    # variable, which would be a reference cycle Perl never collects (the
+    # getArtistMbidByName leak fixed in 0.9.95). $carry counts an inconclusive step
+    # the pass inherits: an alias lookup that FAILED before a parts-only pass.
     my $runPass = sub {
-        my ($self, $alts) = @_;
+        my ($self, $alts, $carry) = @_;
         my @result       = map { undef } @adapters;   # undef = pending, [] = miss, [..] = match
         my $resolved     = 0;
         my $servicesPending = scalar @adapters;
-        my $inconclusive = 0;   # services that couldn't be queried (no handler / timeout / error)
+        my $inconclusive = $carry || 0;   # services that couldn't be queried (no handler / timeout / error)
         my $refused      = 0;   # of those, searches Spotify refused unsent (the 'refused' tag)
+        # The RAW strings this pass sends to every service. The first pass sends the
+        # credit as given. The second sends it again only when there are other names
+        # to match its results against (with none, the first pass's answer would just
+        # repeat), plus each name in a joint credit.
+        my @queries = !$alts ? ($artist) : ((@$alts ? ($artist) : ()), @parts);
+        # Where the NAME searches start in @queries: their matches face $sizeKeep.
+        my $firstName = !$alts ? scalar(@queries) : (@$alts ? 1 : 0);
 
         my $store = sub {
             my ($items, $win) = @_;
@@ -8315,13 +8492,21 @@ sub _findPlayable {
             # on a CLEAN miss: an inconclusive one already retries on its schedule. A
             # lookup that FAILS makes the miss inconclusive, so it is retried on that
             # schedule too rather than pinned for the day on half an answer.
+            #
+            # A JOINT CREDIT'S NAMES ride in the same pass (2026-10-16, see @parts):
+            # each is searched beside the other names. A credit with parts gets the
+            # pass even when the artist has no other names, and even when the lookup
+            # FAILED, in which case the pass carries that failure, so a miss still
+            # reads inconclusive and keeps its retry schedule.
             if (!@$items && !$inconclusive && !$alts) {
                 _artistAltNames($artist, $artistMbid, sub {
                     my ($names) = @_;
-                    if (ref $names eq 'ARRAY' && @$names) {
-                        $log->info("play-via '$query': no match; retrying with "
-                            . scalar(@$names) . " other name(s) for the artist");
-                        return $self->($self, $names);
+                    my $other = ref $names eq 'ARRAY' ? scalar(@$names) : 0;
+                    if ($other || @parts) {
+                        $log->info("play-via '$query': no match; retrying with $other other name(s)"
+                            . " for the artist" . (@parts ? " and the credit's names '"
+                            . join("', '", @parts) . "'" : ''));
+                        return $self->($self, ($other ? $names : []), (defined $names ? 0 : 1));
                     }
                     $inconclusive++ unless defined $names;
                     $store->($items, $win);
@@ -8343,6 +8528,10 @@ sub _findPlayable {
                 $settled = 1;
                 $servicesPending--;
                 Slim::Utils::Timers::killSpecific($svcTimer) if $svcTimer;   # cancel this service's timeout
+                # killSpecific frees only LMS's own copy of the watcher; ours closes the cycle
+                # watcher -> timer sub -> $settle -> $svcTimer, which kept every search alive
+                # (code review 2026-10-22).
+                undef $svcTimer;
                 return if $resolved; # still release the background tail counter
                 # undef arg = the service couldn't be queried (no API handler / timeout /
                 # error / broken renderer) → contributes no match, but INCONCLUSIVELY (a
@@ -8385,19 +8574,65 @@ sub _findPlayable {
                 $resolve->();
             };
 
+            my @q = map { _spellQuery($_, $a->{query_enc}) } @queries;
+            # ONE PATH for one query and for several (code review 2026-10-22, finding 6:
+            # a separate one-query path had drifted from this one, and the name-search
+            # size check had to be written into both). The service settles once every
+            # query has answered, with the union of their matches. No match anywhere and
+            # any query unanswered = inconclusive, carrying Spotify's 'refused' tag if a
+            # refusal was among them; otherwise a clean miss. Each query answers once: an
+            # adapter that calls back and then dies cannot count twice. The timeout settles
+            # the same way with what has answered so far: a match found is a match, and with
+            # none the still-unanswered queries make it inconclusive. Each query's matches go
+            # in ITS OWN slot and the union reads them in query order, so the first row (the
+            # primary, the one cached) does not depend on which answer arrived first (code
+            # review 2026-10-21). An album a LATER query finds again is dropped; repeats
+            # inside one answer are left as the service sent them, so a one-query pass hands
+            # on exactly what its adapter answered, as the old one-query path did.
+            my $left = scalar @q;
+            my (@slot, $failed, $tag);
+            my $finish = sub {
+                my ($timedOut) = @_;
+                my (%seen, @got);
+                for my $s (@slot) {
+                    my @mine = @{ $s || [] };
+                    push @got, grep { !defined $_->{_albumid} || !$seen{ $_->{_albumid} } } @mine;
+                    $seen{ $_->{_albumid} } = 1 for grep { defined $_->{_albumid} } @mine;
+                }
+                if (@got)                    { $settle->(\@got) }
+                elsif ($failed || $timedOut) { $settle->(undef, $tag) }
+                else                         { $settle->([]) }
+            };
             # Per-service timeout → inconclusive (not a confirmed miss) so a slow/hung
-            # service retries soon rather than caching a false no-match for the day.
+            # service retries soon rather than caching a false no-match for the day. It
+            # settles through $finish, so the matches its answered queries already found
+            # are kept rather than dropped (code review 2026-10-21). Armed here, after
+            # $finish exists and BEFORE any search is launched below, so a synchronous
+            # answer still finds it to kill. (Until the fourth code review, 2026-10-23, it
+            # was armed above through an $onTimeout set here, behind a `$settle->(undef)`
+            # fallback that every pass made unreachable since 1.0.40.)
             $svcTimer = Slim::Utils::Timers::setTimer(undef, time() + STREAM_SVC_TIMEOUT, sub {
+                undef $svcTimer;   # fired: drop our copy of the watcher (see $settle)
                 return if $settled;
                 $log->warn("play-via $svc timed out") unless $resolved;
-                $settle->(undef);
+                $finish->(1);
             });
-
-            my $queryEnc = ($a->{query_enc} || 'bytes') eq 'chars' ? $qChars : $qBytes;
-            eval { $a->{run}->($client, $queryEnc, $artistNorm, $albumNorm, $svc, $settle, $album, $alts); 1 } or do {
-                $log->warn("play-via $svc failed: $@");
-                $settle->(undef);
+            my $one = sub {
+                my ($k, $res, $t) = @_;
+                if (ref $res eq 'ARRAY') { $slot[$k] = $k >= $firstName ? $sizeKeep->($res, $svc) : $res }
+                else { $failed++; $tag = 'refused' if ($t // '') eq 'refused' }
+                return if --$left;
+                $finish->(0);
             };
+            for my $k (0 .. $#q) {
+                my $done = 0;
+                my $cb   = sub { return if $done++; $one->($k, @_) };
+                eval { $a->{run}->($client, $q[$k], $artistNorm, $albumNorm, $svc, $cb, $album, $alts); 1 } or do {
+                    $log->warn("play-via $svc failed: $@");
+                    $cb->(undef);
+                };
+            }
+            $finish->(0) unless @q;   # no query at all (no pass builds one): a clean miss, as before
         }
     };
     $runPass->($runPass, undef);
@@ -8713,18 +8948,17 @@ sub _attachFavUrl {
         push @params, 'rt=' . $relType;
     }
 
-    # NO '&tc=' (the service track count) — 0.9.142 added one and 0.9.143 removed it again as
-    # measurably dead. The count fields (Qobuz tracks_count / Deezer nb_tracks / TIDAL
-    # numberOfTracks) are real, but they live on each service's per-ALBUM endpoint and are
-    # ABSENT from the SEARCH responses these matches come from, so nothing was ever sent.
-    # (Spotify is the ONE exception — its search payload really does carry total_tracks and
-    # Spotty's normalize() keeps it, which is why _candReleaseType reads it. It changes
-    # nothing here: Spotify returns early from this sub, keeping Spotty's own favorites_url.)
-    # Verified live rather than assumed: adding a 3-track MusicBrainz Single from a match row
-    # logged `rel=single` at insert on all three services, then LL's own check corrected it to
-    # `ep` (Qobuz 1.5 ms, Tidal 150 ms, Deezer 2-277 ms) — i.e. LL always did the work. Don't
-    # re-add this without ONE real end-to-end observation of a count arriving: every test
-    # written for it supplied the field itself, which is exactly how it shipped inert.
+    # NO '&tc=' (the service track count) — 0.9.142 added one and 0.9.143 removed it again.
+    # The reason given then, that search responses carry no count, is WRONG (corrected
+    # 2026-10-22): Qobuz `catalog/search` rows carry tracks_count (seen live through PFR 1.0.3,
+    # which sizes its matches from them), Deezer `/search/album` rows carry nb_tracks (every row
+    # of the 2026-10-22 measurement), and Spotify's carry total_tracks; TIDAL's numberOfTracks
+    # has not been seen in a search result. _candTrackCount reads all four for _findPlayable's
+    # name-search size check. The 0.9.143 test was confounded: it sent &rt= beside &tc=, and LL
+    # lets &rt= win over a count. What still holds is the outcome: LL takes the release type
+    # from &rt=, so a count here would change nothing it does. (Spotify returns early from
+    # this sub anyway, keeping Spotty's own favorites_url.) Re-add it only for something LL
+    # would use a count for that &rt= does not already decide.
     $fav .= '?' . join('&', @params) if @params;
     $it->{favorites_url} = $fav;
 }
@@ -8849,9 +9083,10 @@ sub _bcMatchItems {
 # otherwise the track count decides — a real ALBUM never has 1-2 tracks, so a low count is
 # a safe single signal, while a many-track album (even if mistyped) stays unflagged. Field
 # names verified per plugin: Qobuz tracks_count, Deezer nb_tracks, TIDAL numberOfTracks,
-# Spotify total_tracks. NOTE: unlike the old dead `&tc=` param, total_tracks is NOT inert —
-# Spotify is the one service whose SEARCH payload actually carries a count (normalize() keeps
-# it), so the count chain below genuinely fires from a Spotify search result. Don't remove it.
+# Spotify total_tracks. The count chain below genuinely fires from SEARCH results: Qobuz,
+# Deezer and Spotify search rows all carry their count (Spotty's normalize() keeps
+# total_tracks); TIDAL's has not been seen in one. (This said Spotify was the only one until
+# 2026-10-22 — wrong, see the &tc= note in _attachFavUrl.) Don't remove it.
 sub _candReleaseType {
     my ($album) = @_;
     return '' unless ref $album eq 'HASH';
@@ -8874,6 +9109,37 @@ sub _candReleaseType {
     return '' unless defined $tc && "$tc" =~ /^\d+$/;
     return 'single' if $tc <= 2;
     return '';   # 3+ tracks: don't presume EP-vs-album — only the single case matters here
+}
+
+# The track count a search result carries, or undef: the same four fields as above
+# (Qobuz tracks_count, Deezer nb_tracks, TIDAL numberOfTracks, Spotify total_tracks).
+# TIDAL's has not been seen in a search result, so a TIDAL candidate is usually undef,
+# which _findPlayable's size check reads as "keep".
+sub _candTrackCount {
+    my ($album) = @_;
+    return undef unless ref $album eq 'HASH';
+    my ($tc) = grep { defined && !ref && /^\d+$/ && $_ > 0 }
+               map { $album->{$_} } qw(tracks_count nb_tracks numberOfTracks total_tracks);
+    return $tc;
+}
+
+# Tracks in a tracklist as API::getTracklist shapes it ({ media => [ { tracks } ] }),
+# or undef when there is none.
+sub _tracklistTotal {
+    my ($tl) = @_;
+    return undef unless ref $tl eq 'HASH' && ref $tl->{media} eq 'ARRAY';
+    my $n = 0;
+    $n += scalar @{ $_->{tracks} } for grep { ref $_ eq 'HASH' && ref $_->{tracks} eq 'ARRAY' } @{ $tl->{media} };
+    return $n || undef;
+}
+
+# A track count's size class: single under 4, EP 4-6, album above (Discography's
+# _sizeFromCounts, counts only: a search result has no duration on most services).
+# undef for no count.
+sub _sizeClass {
+    my ($n) = @_;
+    return undef unless defined $n && "$n" =~ /^\d+$/ && $n > 0;
+    return $n < 4 ? 'single' : $n <= 6 ? 'ep' : 'album';
 }
 
 # Extract a release YEAR from a streaming service's RAW result hash — the LAST
@@ -8983,6 +9249,7 @@ sub _searchQobuz {
             }
             $item->{_albumid} = $album->{id};   # native id → ListenLater favurl (album:<id>)
             $item->{_ctype}   = _candReleaseType($album);   # album/single/ep — for the type filter
+            $item->{_ctc}     = _candTrackCount($album);   # its track count — for the name-search size check
             $item->{_year}    = _svcYear($album);           # service release year (trending date fallback)
             # The service's own ALBUM TITLE, for Listen Later's '&al=' (see _attachFavUrl).
             # Taken from the RAW album hash, never from the rendered node: `name`/`line1` are
@@ -9142,9 +9409,12 @@ sub _searchBandcampOnly {
 
     my $done   = 0;
     my $bcTimer;
+    my $tryNext;   # declared here so $finish can let go of it (see _resolveTracks)
     my $finish = sub {
         return if $done; $done = 1;
+        undef $tryNext;   # it calls itself through this variable (see _resolveTracks)
         Slim::Utils::Timers::killSpecific($bcTimer) if $bcTimer;   # cancel the unused watchdog
+        undef $bcTimer;   # our copy closes a cycle with the timer sub (see _findPlayable)
         my @items = (ref $_[0] eq 'ARRAY') ? @{ $_[0] } : ();
         return $noMatch->() unless @items;
 
@@ -9197,21 +9467,20 @@ sub _searchBandcampOnly {
     # Try each query in turn; the FIRST with a match wins (so the common combined
     # query still does a single search — extra searches happen only on a miss).
     # These run on a deliberate user tap, so a few sequential searches are fine.
-    my $tryNext;
     $tryNext = sub {
         return if $done;   # watchdog (or a match) already finished us — don't start another search
         my $q = shift @queries;
         unless (defined $q) { $finish->([]); return; }   # queries exhausted → no match
-        my $queryEnc = $q;
-        utf8::encode($queryEnc) if utf8::is_utf8($queryEnc);
+        my $queryEnc = _spellQuery($q, $bc->{query_enc});   # Bandcamp's table row says octets
         $log->info("manual bandcamp: trying '$q'");
         eval {
             $bc->{run}->($client, $queryEnc, $artistNorm, $albumNorm, 'Bandcamp', sub {
                 my @m = (ref $_[0] eq 'ARRAY') ? @{ $_[0] } : ();
-                @m ? $finish->(\@m) : $tryNext->();
+                # undef once finished: a search answering after the budget starts nothing
+                @m ? $finish->(\@m) : $tryNext ? $tryNext->() : ();
             }, $album);
             1;
-        } or do { $log->warn("manual bandcamp search failed: $@"); $tryNext->(); };
+        } or do { $log->warn("manual bandcamp search failed: $@"); $tryNext->() if $tryNext; };
     };
 
     # One overall watchdog covering all attempts (scaled by the query count, capped)
@@ -9260,6 +9529,7 @@ sub _searchTidal {
             }
             $item->{_albumid} = $album->{id};   # native id → ListenLater favurl (album:<id>)
             $item->{_ctype}   = _candReleaseType($album);   # album/single/ep — for the type filter
+            $item->{_ctc}     = _candTrackCount($album);   # its track count — for the name-search size check
             $item->{_year}    = _svcYear($album);           # service release year (trending date fallback)
             # The service's own ALBUM TITLE, for Listen Later's '&al=' (see _attachFavUrl).
             # Taken from the RAW album hash, never from the rendered node: `name`/`line1` are
@@ -9327,6 +9597,7 @@ sub _searchDeezer {
             }
             $item->{_albumid} = $album->{id};   # native id → ListenLater favurl (album:<id>)
             $item->{_ctype}   = _candReleaseType($album);   # album/single/ep — for the type filter
+            $item->{_ctc}     = _candTrackCount($album);   # its track count — for the name-search size check
             $item->{_year}    = _svcYear($album);           # service release year (trending date fallback)
             # The service's own ALBUM TITLE, for Listen Later's '&al=' (see _attachFavUrl).
             # Taken from the RAW album hash, never from the rendered node: `name`/`line1` are
@@ -9413,6 +9684,7 @@ sub _searchSpotify {
             $item->{_albumid}  = $sid;
             $item->{_svctitle} = $album->{name};            # raw service title (name, not title, on Spotify)
             $item->{_ctype}    = _candReleaseType($album);  # album/single/ep — for the type filter (album_type)
+            $item->{_ctc}      = _candTrackCount($album);   # its track count — for the name-search size check
             $item->{_year}     = _svcYear($album);          # service release year (trending date fallback)
             push @out, $item;
         }
@@ -9497,13 +9769,9 @@ sub _findPlayableTrack {
     # confirmed against Tidal: it returns "L.U.C.K.Y" for the raw query but not for
     # the spaced one. Normalisation is only for OUR match validation (_trackMatches);
     # the outgoing query must stay faithful to what the service indexed.
-    # Both spellings, per-adapter query_enc — see the album-search site's note
-    # (Qobuz/Tidal/Spotify need characters, Deezer/Bandcamp octets).
+    # Spelled per adapter by its query_enc (_spellQuery: Qobuz/Tidal/Spotify need
+    # characters, Deezer/Bandcamp octets).
     my $qRaw       = join(' ', grep { length } $artist, $title);
-    my $qChars     = $qRaw;
-    utf8::decode($qChars) unless utf8::is_utf8($qChars);   # no-op if not valid UTF-8
-    my $qBytes     = $qRaw;
-    utf8::encode($qBytes) if utf8::is_utf8($qBytes);
 
     # A title is the one thing we always need; missing streaming adapters is NOT
     # fatal — the library may still satisfy the track (handled below), so don't
@@ -9699,9 +9967,15 @@ sub _findPlayableTrack {
             my $settled = 0;
             my $svcTimer;
             my $settle  = sub {
-                return if $settled || $resolved;
+                return if $settled;
                 $settled = 1;
+                # Cancel this service's timeout BEFORE the $resolved check, as the album
+                # path does: once a higher-priority service has won, a late answer here
+                # must still stop its own timer, or it stays armed for
+                # STREAM_SVC_TIMEOUT holding the whole resolve (code review 2026-10-22).
                 Slim::Utils::Timers::killSpecific($svcTimer) if $svcTimer;   # cancel this service's timeout
+                undef $svcTimer;   # our copy closes a cycle with the timer sub (see _findPlayable)
+                return if $resolved;
                 # undef arg = the service couldn't be queried (no API handler / timeout
                 # / error) → contributes no match, but INCONCLUSIVELY (not a real miss).
                 if (!defined $_[0]) {
@@ -9720,12 +9994,13 @@ sub _findPlayableTrack {
             };
 
             $svcTimer = Slim::Utils::Timers::setTimer(undef, time() + STREAM_SVC_TIMEOUT, sub {
+                undef $svcTimer;   # fired: drop our copy of the watcher (see _findPlayable)
                 return if $settled || $resolved;
                 $log->warn("track-match $svc timed out");
                 $settle->(undef);   # inconclusive, not a confirmed miss
             });
 
-            my $queryEnc = ($a->{query_enc} || 'bytes') eq 'chars' ? $qChars : $qBytes;
+            my $queryEnc = _spellQuery($qRaw, $a->{query_enc});
             eval { $a->{runTrack}->($client, $queryEnc, $artistNorm, $titleNorm, $album, $settle, $title); 1 } or do {
                 $log->warn("track-match $svc failed: $@");
                 $settle->(undef);   # inconclusive, not a confirmed miss
@@ -11120,6 +11395,7 @@ sub _warmLastfm {
         my $next = sub {
             return if $settled++;
             Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+            undef $watchdog;   # our copy closes a cycle with the timer sub (see _findPlayable)
             $lastfmRequestBusy = 0;
             $lastfmNextAt = time() + 1;
             Slim::Utils::Timers::setTimer(undef, $lastfmNextAt, $self, $self);

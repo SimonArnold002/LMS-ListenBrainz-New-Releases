@@ -5,10 +5,10 @@ package Plugins::ListenBrainzFreshReleases::DSTM;
 # Plugin::postinitPlugin (mirrors HomeExtras.pm — NOT a separate LMS plugin):
 #
 #   * ListenBrainz Radio          — seeds from the artist of the track you were
-#                                   last playing, fans out to similar artists
-#                                   (labs similar-artists) and their top
-#                                   recordings, and EVOLVES: each top-up reseeds
-#                                   from where the music has drifted. This is the
+#                                   last playing, asks ListenBrainz's own LB
+#                                   Radio for that artist, plays through the list it
+#                                   sends, then EVOLVES: the next list is seeded from
+#                                   where the music has drifted. This is the
 #                                   "follow on from what's playing, then grow"
 #                                   behaviour.
 #   * ListenBrainz Recommended    — your personalised collaborative-filtering
@@ -39,26 +39,14 @@ my $cache = Plugins::ListenBrainzFreshReleases::DB::store();
 # CF recommendations regenerate ~weekly; cache the resolved name-pool a day.
 use constant RECS_TTL => 24 * 3600;
 
-# How many artists to fan out across per radio refresh (the seed + similar), and
-# how many top recordings to take from each — the candidate pool per top-up. A
-# wide fan-out with few tracks each keeps the radio varied.
-use constant ARTIST_FANOUT     => 24;
-use constant PER_ARTIST_TRACKS => 8;
-# Sample PER_ARTIST_TRACKS from this many of an artist's top recordings (random
-# within the slice) so it's not always the same greatest hits.
-use constant PER_ARTIST_POOL   => 40;
-
-# Diversity controls: at most this many tracks from one artist per top-up, and
-# don't reuse an artist until this many others have been served (a per-player
-# FIFO cooldown), so successive top-ups rotate artists instead of repeating.
+# Diversity controls for Recommended: at most this many tracks from one artist per
+# top-up, and don't reuse an artist until this many others have been served (a
+# per-player FIFO cooldown), so successive top-ups rotate artists instead of repeating.
 use constant MAX_PER_ARTIST => 1;
 use constant ARTIST_COOLDOWN => 24;
 
-# Last.fm similar-artist fallback (used when ListenBrainz has no similar artists
-# for the seed AND the built-in Last.fm key is in use). Capped lower than ARTIST_FANOUT
-# because Last.fm gives artist NAMES — each one without an inline MBID costs a
-# community-API name->MBID lookup to become fannable.
-use constant LFM_FANOUT => 12;
+# How many similar artists to give LB Radio in one request, when it has none of its own.
+use constant RADIO_ARTISTS => 5;
 
 # Cap simultaneous name->MBID lookups when resolving Last.fm artists. The lookup is
 # the community API alone since 2026-09-14 (API::getArtistMbidByName — no MusicBrainz
@@ -81,9 +69,11 @@ use constant PLAYED_MAX => 5000;
 my $API   = 'Plugins::ListenBrainzFreshReleases::API';
 my $DSTMP = 'Slim::Plugin::DontStopTheMusic::Plugin';
 
-# Per-client radio state: { served => { recording_mbid => 1 }, next_seed => mbid }.
+# Per-client radio state: { served => { recording_mbid => 1 }, next_seed => mbid,
+# list => { tracks => [...], last => url } }.
 # served keeps successive top-ups varied; next_seed lets the radio drift when the
-# live queue offers no fresh MusicBrainz-tagged seed (e.g. our own streaming adds).
+# live queue offers no fresh MusicBrainz-tagged seed (e.g. our own streaming adds);
+# list is what is left of LB Radio's last answer, and the last track added from it.
 my %state;
 
 # ---------------------------------------------------------------------------
@@ -114,6 +104,31 @@ sub radio {
         return;
     }
 
+    # LB Radio needs a ListenBrainz token; without one, play from Recommended.
+    unless (length($prefs->get('token') // '')) {
+        $log->info("DSTM radio: no token set, using recommendations");
+        _recommendedFill($client, $cb);
+        return;
+    }
+
+    my $ask = sub { _newRadio($client, $cb) };
+    if (_listIsPlaying($client)) { _playFromList($client, $cb, $ask); }
+    else                         { $ask->(); }
+}
+
+# Is the queue still ending with the last track we added from LB Radio's list?
+# If not, something else has been put on.
+sub _listIsPlaying {
+    my ($client) = @_;
+    my $last = ($state{$client->id}{list} || {})->{last};
+    my $pl   = eval { Slim::Player::Playlist::playList($client) };
+    return 0 unless defined $last && ref $pl eq 'ARRAY' && @$pl;
+    return (_queueUrl($pl->[-1]) // '') eq $last ? 1 : 0;
+}
+
+# Start a new radio from the artist of the track playing.
+sub _newRadio {
+    my ($client, $cb) = @_;
     my $cid = $client->id;
     my ($seedMbid, $seedName) = _seedArtist($client);
 
@@ -164,63 +179,72 @@ sub radio {
     $drift->();
 }
 
-# Run the similar-artists → top-recordings → resolve chain for a seed artist MBID.
-# $seedName (when known) enables the Last.fm fallback if ListenBrainz has no
-# similar artists for the seed.
+# Radio for one artist. LB Radio first; when it knows nobody similar, take similar artists
+# from the community API, then from Last.fm, and ask LB Radio for those. Recommended is last.
 sub _radioFromArtist {
     my ($client, $cb, $seed, $seedName) = @_;
 
     $log->info("DSTM radio: seed artist $seed" . (length($seedName // '') ? " ($seedName)" : ''));
-    $API->getSimilarArtists($seed,
+    my $viaNames = sub {
+        _radioViaNames($client, $cb, $seedName,
+            sub {
+                _radioViaNames($client, $cb, $seedName,
+                    sub { _recommendedFill($client, $cb) }, 'lastfm');
+            }, 'hosted');
+    };
+    $API->getLbRadio([$seed],
         sub {
-            my $similar = shift // [];
-            if (@$similar) {
-                # The seed artist itself plus a weighted-random pick of similar
-                # artists (higher score = likelier, but randomised so it evolves).
-                my @artists = ($seed, _pickSimilar($similar, ARTIST_FANOUT - 1));
-                _collectArtistTracks(\@artists, sub {
-                    _resolveAndReturn($client, $cb, shift // [], 'radio');
-                });
+            my $tracks = shift;
+            # Nothing but the artist's own tracks, joint ones included, is not a radio.
+            my $others = grep { my $t = $_; !grep { $_ eq $seed } @{ $t->{artist_mbids} } } @$tracks;
+            unless ($others) {
+                $log->info("DSTM radio: LB Radio has no similar artists for $seed");
+                $viaNames->();
+                return;
             }
-            else {
-                # ListenBrainz has no similar artists for this seed (a known gap)
-                # → try the hosted API, then Last.fm, before giving up. Hosted goes
-                # first because it needs no API key and its entries carry MBIDs, so
-                # it costs no MusicBrainz lookups; Last.fm stays behind it as the
-                # rung for anyone whose seed it does not know. Final fallback = the
-                # seed's own top recordings (then DSTM's own random if even that's
-                # empty), as before.
-                $log->info("DSTM radio: no LB similar artists for $seed");
-                _radioViaNames($client, $cb, $seed, $seedName,
-                    sub {
-                        _radioViaNames($client, $cb, $seed, $seedName,
-                            sub { _radioSeedOnly($client, $cb, $seed) }, 'lastfm');
-                    }, 'hosted');
-            }
+            _playLbRadio($client, $cb, $tracks);
         },
-        # LB request failed → try the same two rungs; final fallback = recommendations.
-        sub {
-            _radioViaNames($client, $cb, $seed, $seedName,
-                sub {
-                    _radioViaNames($client, $cb, $seed, $seedName,
-                        sub { _recommendedFill($client, $cb) }, 'lastfm');
-                }, 'hosted');
-        },
+        $viaNames,
     );
 }
 
-# Seed-only fan-out — the original empty-similar behaviour (just the seed artist's
-# own top recordings). Empty pool → _resolveAndReturn returns [] → DSTM goes random.
-sub _radioSeedOnly {
-    my ($client, $cb, $seed) = @_;
-    _collectArtistTracks([$seed], sub {
-        _resolveAndReturn($client, $cb, shift // [], 'radio');
+# Keep LB Radio's list for this player, without the tracks it has already had, and start on it.
+sub _playLbRadio {
+    my ($client, $cb, $tracks) = @_;
+    my $st = $state{$client->id} ||= {};
+    $st->{list} = { tracks => [ grep { !$st->{served}{ $_->{recording_mbid} } } @$tracks ] };
+    _playFromList($client, $cb, sub {
+        $log->info("DSTM radio: nothing in the list can be played, using recommendations");
+        _recommendedFill($client, $cb);
+    });
+}
+
+# Add the next tracks of the kept list, in LB Radio's order. When none of them can be
+# played, take the ones after. $usedUp is called when the list has no more.
+sub _playFromList {
+    my ($client, $cb, $usedUp) = @_;
+    my $st   = $state{$client->id};
+    my $list = $st->{list};
+    my @next = splice(@{ $list->{tracks} }, 0, _batch());
+    unless (@next) { $usedUp->(); return; }
+
+    $st->{served}{ $_->{recording_mbid} } = 1 for @next;
+    my @artists = grep { $_ } map { $_->{artist_mbids}[0] } @next;
+    $st->{next_seed} = (shuffle @artists)[0] if @artists;
+
+    _matchTracks($client, \@next, 'radio', sub {
+        my ($urls, $timedOut) = @_;
+        # Out of time means the services are not answering, so more tracks would not help.
+        if (!@$urls && !$timedOut) { _playFromList($client, $cb, $usedUp); return; }
+        $list->{last} = $urls->[-1] if @$urls;
+        $log->info("DSTM radio: " . scalar(@{ $list->{tracks} }) . " track(s) left in the list");
+        $cb->($client, $urls);
     });
 }
 
 # Name-based similar-artist fallback for the radio. Needs the seed's NAME;
-# resolves the returned artist names to MBIDs (bounded, parallel) and fans out
-# from them plus the seed. Nothing usable → $orig->().
+# resolves the returned artist names to MBIDs (bounded, parallel) and asks LB Radio
+# for the closest RADIO_ARTISTS of them. Nothing usable → $orig->().
 #
 # $src selects the source and is the whole difference between the two rungs:
 #   'hosted' — the hosted LMS-community API. NO KEY NEEDED, and every entry it
@@ -233,7 +257,7 @@ sub _radioSeedOnly {
 # is shared, because both sources deliberately return the same
 # { name, artist_mbid, score } shape.
 sub _radioViaNames {
-    my ($client, $cb, $seed, $seedName, $orig, $src) = @_;
+    my ($client, $cb, $seedName, $orig, $src) = @_;
     $src ||= 'lastfm';
 
     unless (length($seedName // '')) { $orig->(); return; }
@@ -256,12 +280,8 @@ sub _radioViaNames {
                 return;
             }
 
-            # Bias toward the source's match score and cap the fan-out (each name
-            # without an inline MBID costs a MusicBrainz lookup to resolve — which
-            # is why this cap matters far less on the hosted source, where every
-            # entry already carries one).
             my @ranked = sort { ($b->{score} // 0) <=> ($a->{score} // 0) } @$similar;
-            @ranked = @ranked[0 .. LFM_FANOUT - 1] if @ranked > LFM_FANOUT;
+            @ranked = @ranked[0 .. RADIO_ARTISTS - 1] if @ranked > RADIO_ARTISTS;
 
             _resolveArtistMbids(\@ranked, sub {
                 my $mbids = shift // [];
@@ -271,9 +291,10 @@ sub _radioViaNames {
                     return;
                 }
                 $log->info("DSTM radio: $src gave " . scalar(@$mbids) . " artist MBID(s)");
-                _collectArtistTracks([ $seed, @$mbids ], sub {
-                    _resolveAndReturn($client, $cb, shift // [], 'radio');
-                });
+                $API->getLbRadio($mbids, sub {
+                    my $tracks = shift;
+                    @$tracks ? _playLbRadio($client, $cb, $tracks) : $orig->();
+                }, $orig);
             });
         },
         sub { $orig->() },
@@ -296,13 +317,17 @@ sub _resolveArtistMbids {
     my $completed = 0;
     my $finished  = 0;
 
+    # The pump calls itself through $pump, so its closure holds its own variable: a
+    # cycle Perl never collects, keeping every top-up's list alive. $finish lets go
+    # (Browse::_resolveTracks has the full note); declared first so it can.
+    my $pump;
     my $finish = sub {
         return if $finished; $finished = 1;
+        undef $pump;
         my %seen;
         $done->([ grep { length && !$seen{$_}++ } @mbids ]);
     };
 
-    my $pump;
     $pump = sub {
         return if $finished;
         while ($active < MBID_RESOLVE_CONCURRENCY && $next < $total) {
@@ -313,7 +338,8 @@ sub _resolveArtistMbids {
                 push @mbids, lc $m if $m;
                 $active--;
                 $completed++;
-                ($completed >= $total) ? $finish->() : $pump->();
+                if ($completed >= $total) { $finish->() }
+                elsif ($pump)             { $pump->() }
             };
             # Inline MBID needs no lookup — complete it immediately (still counts
             # against $active so the loop accounts for it before resolving).
@@ -361,54 +387,6 @@ sub _seedArtist {
     return (undef, undef);
 }
 
-# Weighted-random pick of $n similar-artist MBIDs (score-biased, de-duplicated).
-sub _pickSimilar {
-    my ($similar, $n) = @_;
-    return () unless ref $similar eq 'ARRAY' && @$similar;
-
-    # Bias toward higher scores but keep randomness: take the top slice then shuffle.
-    my @ranked = sort { ($b->{score} // 0) <=> ($a->{score} // 0) } @$similar;
-    my $slice  = @ranked > ($n * 4) ? ($n * 4) : scalar @ranked;
-    my @pool   = @ranked[0 .. $slice - 1];
-    my @picked = (shuffle @pool)[0 .. ($n < @pool ? $n - 1 : $#pool)];
-    return map { $_->{artist_mbid} } grep { $_->{artist_mbid} } @picked;
-}
-
-# Fan out top-recordings-for-artist across the chosen artists (bounded, parallel),
-# merge into a candidate list of { recording_mbid, title, artist, artist_mbid }.
-sub _collectArtistTracks {
-    my ($artistMbids, $done) = @_;
-
-    my @artists = grep { $_ } @$artistMbids;
-    unless (@artists) { $done->([]); return; }
-
-    my @cands;
-    my $pending  = scalar @artists;
-    my $finished = 0;
-    my $finish = sub { return if $finished; $finished = 1; $done->(\@cands); };
-
-    for my $ambid (@artists) {
-        $API->getTopRecordingsForArtist($ambid,
-            sub {
-                my $recs = shift // [];
-                # Sample from a deeper slice of the artist's catalogue (top
-                # PER_ARTIST_POOL) rather than always the top PER_ARTIST_TRACKS, so
-                # the radio plays album cuts too instead of the same greatest hits
-                # every refresh.
-                my $deep = @$recs > PER_ARTIST_POOL ? PER_ARTIST_POOL : scalar @$recs;
-                my @pool = shuffle @{ $recs }[0 .. $deep - 1];
-                my $take = @pool > PER_ARTIST_TRACKS ? PER_ARTIST_TRACKS : scalar @pool;
-                for my $r (@pool[0 .. $take - 1]) {
-                    next unless $r->{recording_mbid};
-                    push @cands, { %$r, artist_mbid => $ambid };
-                }
-                $finish->() if --$pending <= 0;
-            },
-            sub { $finish->() if --$pending <= 0; },
-        );
-    }
-}
-
 # ===========================================================================
 # Mixer 2 — ListenBrainz Recommended (personalised CF pool, shuffled)
 # ===========================================================================
@@ -430,7 +408,7 @@ sub _recommendedFill {
 
     my $serve = sub {
         my $pool = shift // [];
-        _resolveAndReturn($client, $cb, $pool, 'recommended');
+        _resolveAndReturn($client, $cb, $pool);
     };
 
     if (my $cached = $cache->get($key)) {
@@ -467,39 +445,63 @@ sub _recommendedFill {
     );
 }
 
-# ===========================================================================
-# Shared: pick fresh candidates, resolve streaming-first, return a batch of URLs.
-# ===========================================================================
+# Pick fresh candidates from the Recommended pool and return a batch of URLs.
 sub _resolveAndReturn {
-    my ($client, $cb, $cands, $which) = @_;
+    my ($client, $cb, $cands) = @_;
     $cands ||= [];
 
     unless (@$cands) {
-        # A 'radio' pool comes back empty when the artist→tracks step yields nothing —
-        # most importantly when ListenBrainz's Popularity API (top-recordings-for-artist)
-        # is disabled server-side ("500 … currently disabled due to high load"). EVERY
-        # radio sub-path (similar-artists, seed-only, AND the Last.fm fallback) funnels
-        # through that one endpoint, so none of them can rescue this; without a net the
-        # handler returns [] and core DSTM drops to random library tracks. Fall back ONCE
-        # to the Recommended CF pool, which is a DIFFERENT endpoint (/1/cf/recommendation)
-        # and stays up during a Popularity outage. 'recommended' never recurses here
-        # (guarded by $which), so an all-endpoints-down case still terminates cleanly.
-        if ($which eq 'radio') {
-            $log->info("DSTM radio: empty candidate pool (Popularity API may be down); falling back to Recommended pool");
-            _recommendedFill($client, $cb);
-            return;
-        }
-        $log->info("DSTM $which: empty candidate pool");
+        $log->info("DSTM recommended: empty candidate pool");
         $cb->($client, []);
         return;
     }
 
-    my $batch = $prefs->get('dstm_batch') || 15;   # match the init default in Plugin.pm
-    my $tryN  = $batch * 3;   # over-fetch: not every candidate resolves to a playable track
+    my $tryN = _batch() * 3;   # over-fetch: not every candidate resolves to a playable track
 
     my $cid    = $client->id;
-    my $seen    = $state{$cid}{served} ||= {};        # recording_mbids served (variety window)
-    my $recent  = $state{$cid}{recent} ||= [];        # FIFO of recently-served artists
+    my $seen   = $state{$cid}{served} ||= {};        # recording_mbids served (variety window)
+    my $recent = $state{$cid}{recent} ||= [];        # FIFO of recently-served artists
+
+    my @candidates = _selectCandidates($cands, $seen, $recent, $tryN);
+    if (!@candidates) {
+        # Pool exhausted (everything served, or all artists on cooldown) → reset.
+        %$seen = (); @$recent = ();
+        @candidates = _selectCandidates($cands, $seen, $recent, $tryN);
+    }
+
+    # Mark attempted recordings + artists served (artists into the FIFO cooldown).
+    my %servedArtists;
+    for my $c (@candidates) {
+        $seen->{ $c->{recording_mbid} } = 1;
+        my $a = _artistKey($c);
+        $servedArtists{$a} = 1 if $a;
+    }
+    push @$recent, keys %servedArtists;
+    splice(@$recent, 0, scalar(@$recent) - ARTIST_COOLDOWN) if @$recent > ARTIST_COOLDOWN;
+
+    _matchTracks($client, \@candidates, 'recommended', sub { $cb->($client, shift) });
+}
+
+# ===========================================================================
+# Shared by both mixers
+# ===========================================================================
+
+# How many tracks to add per top-up.
+sub _batch { return $prefs->get('dstm_batch') || 15 }   # match the init default in Plugin.pm
+
+# The URL of one play queue entry, which LMS holds as a track object or a plain URL.
+sub _queueUrl {
+    my ($t) = @_;
+    my $u = eval { (ref $t && $t->can('url')) ? $t->url : (!ref $t ? $t : undef) };
+    return ref $u ? undef : $u;
+}
+
+# Match tracks to the library and the streaming services. Calls $done with the URLs
+# to add, never one this session has had, and whether the matching ran out of time.
+sub _matchTracks {
+    my ($client, $tracks, $which, $done) = @_;
+    my $batch   = _batch();
+    my $cid     = $client->id;
     my $played  = $state{$cid}{played} ||= {};        # track URLs EVER queued this session — never reset
     my $playedQ = $state{$cid}{played_order} ||= [];  # same urls in insertion order, for the FIFO cap
 
@@ -509,37 +511,15 @@ sub _resolveAndReturn {
     my $plist = eval { Slim::Player::Playlist::playList($client) };
     if (ref $plist eq 'ARRAY') {
         for my $t (@$plist) {
-            my $u = eval { (ref $t && $t->can('url')) ? $t->url : (!ref $t ? $t : undef) };
-            $blocked{$u} = 1 if defined $u && !ref $u;
+            my $u = _queueUrl($t);
+            $blocked{$u} = 1 if defined $u;
         }
     }
 
-    my @candidates = _selectCandidates($cands, $seen, $recent, $tryN);
-    if (!@candidates) {
-        # Pool exhausted (everything served, or all artists on cooldown) → reset.
-        %$seen = (); @$recent = ();
-        @candidates = _selectCandidates($cands, $seen, $recent, $tryN);
-    }
-
-    # Mark attempted recordings + artists served (artists into the FIFO cooldown),
-    # and remember an artist to drift toward next refresh.
-    my %servedArtists;
-    for my $c (@candidates) {
-        $seen->{ $c->{recording_mbid} } = 1;
-        my $a = _artistKey($c);
-        $servedArtists{$a} = 1 if $a;
-    }
-    push @$recent, keys %servedArtists;
-    splice(@$recent, 0, scalar(@$recent) - ARTIST_COOLDOWN) if @$recent > ARTIST_COOLDOWN;
-    if ($which eq 'radio') {
-        my @ambids = grep { $_ } map { $_->{artist_mbid} } @candidates;
-        $state{$cid}{next_seed} = (shuffle @ambids)[0] if @ambids;
-    }
-
-    Plugins::ListenBrainzFreshReleases::Browse::_resolveTracks($client, \@candidates, sub {
-        my $items = shift // [];
+    Plugins::ListenBrainzFreshReleases::Browse::_resolveTracks($client, $tracks, sub {
+        my ($items, $timedOut) = @_[0, 4];
         my @urls;
-        for my $it (@$items) {
+        for my $it (@{ $items || [] }) {
             last if @urls >= $batch;
             my $u = $it->{url};
             next unless defined $u && !ref $u;
@@ -557,16 +537,15 @@ sub _resolveAndReturn {
             delete $played->{$old};
         }
         $log->info("DSTM $which: returning " . scalar(@urls) . " track(s) from "
-            . scalar(@candidates) . " candidate(s)");
-        $cb->($client, \@urls);
+            . scalar(@$tracks) . " candidate(s)");
+        $done->(\@urls, $timedOut);
     }, LIB_MODE);
 }
 
-# Identity used for per-artist diversity: MBID where we have one (radio), else the
-# normalised artist name (recommended pool carries no artist MBID).
+# Identity used for per-artist diversity: the normalised artist name (the
+# Recommended pool carries no artist MBID).
 sub _artistKey {
     my ($c) = @_;
-    return $c->{artist_mbid} if $c->{artist_mbid};
     my $n = lc($c->{artist} // '');
     $n =~ s/^\s+|\s+$//g;
     return length $n ? "n:$n" : undef;

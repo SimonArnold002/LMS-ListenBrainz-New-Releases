@@ -49,11 +49,14 @@ use constant PROBE_TIMEOUT => 8;
 # with it the settings page) open indefinitely. A target still running when it
 # fires keeps its pre-filled 'timed out' row, so the report is always complete.
 use constant OVERALL_DEADLINE => 12;
+# The last retry of a probe goes out this long before the report closes: a round trip
+# (0.2-0.7 s measured) and the queue's own gap (1.1 s) fit.
+use constant RETRY_MARGIN => 2;
 
 # Gap between two probes of the SAME remote host that do NOT go through the
 # plugin's MusicBrainz queue — today, only the fallback when API::mbGet is missing.
-# Public MusicBrainz probes are paced by that queue instead (see run), and a local
-# mirror is never paced.
+# Public MusicBrainz and ListenBrainz probes are paced by the plugin's own queues
+# instead (see run), and a local mirror is never paced.
 #
 # THE QUEUE CHANGED THE WORST CASE. It sends one request at a time, so the search
 # probe goes out only once the identity probe has SETTLED: up to PROBE_TIMEOUT + gap
@@ -74,17 +77,25 @@ sub run {
     my ($class, $cb) = @_;
 
     my @targets = _targets();
+    # When this report closes, on the one clock the queue reads (its timer below too: a
+    # whole-second time() closed it up to a second early). A probe's RETRY may be sent up
+    # to RETRY_MARGIN before it, so its answer arrives in time, and NOTHING of the report's
+    # is sent after it.
+    my $closesAt = Time::HiRes::time() + OVERALL_DEADLINE;
     my @rows;
     my $pending = 0;
     my $done    = 0;
     my $timer;
-    # Per row: handed to the MusicBrainz queue, actually sent, settled by a callback.
+    # Per row: handed to one of the plugin's queues, actually sent, settled by a callback.
     my (@viaQueue, @sent, @settled);
 
     my $finish = sub {
         return if $done;
         $done = 1;
         Slim::Utils::Timers::killSpecific($timer) if $timer;
+        # The timer's sub IS this closure, which captures $timer: drop our copy, or
+        # killSpecific leaves the watcher and every probe row alive.
+        undef $timer;
 
         # A QUEUED PROBE THE DEADLINE CAUGHT UNSENT DID NOT TIME OUT — it never had a
         # turn, because the request ahead of it was slow. Its pre-filled "fail / timed
@@ -93,7 +104,8 @@ sub run {
         for my $i (0 .. $#targets) {
             next unless $viaQueue[$i] && !$sent[$i] && !$settled[$i];
             $rows[$i] = _row($targets[$i], 'warn', 0, undef,
-                'not probed - still queued behind a slow MusicBrainz request');
+                'not probed - still queued behind other '
+                . ($targets[$i]{queue} eq 'lbGet' ? 'ListenBrainz' : 'MusicBrainz') . ' requests');
         }
 
         # Log the whole report too, so a user who can reach log.txt but not the
@@ -130,7 +142,7 @@ sub run {
         return;
     }
 
-    $timer = Slim::Utils::Timers::setTimer(undef, time() + OVERALL_DEADLINE, $finish);
+    $timer = Slim::Utils::Timers::setTimer(undef, $closesAt, $finish);
 
     # SAME-HOST PROBES ARE STAGGERED. The MusicBrainz identity row and the search-
     # index row are built from the same _mbBase, so on a default install with no
@@ -153,7 +165,9 @@ sub run {
         # everything this server sends. The queue does the pacing, so no stagger.
         # The probes ask for the FRONT, so a warm's queued lookups wait ~2s for
         # them instead of the user's check waiting behind all of those.
-        my $queued = ($t->{mb_queue} && API_PKG->can('mbGet')) ? 1 : 0;
+        # LISTENBRAINZ THE SAME: its probes go through the one ListenBrainz queue.
+        my $queue  = $t->{queue};
+        my $queued = ($queue && API_PKG->can($queue)) ? 1 : 0;
         $viaQueue[$i] = $queued;
 
         my ($host) = ($t->{url} // '') =~ m{^\w+://([^/:]+)};
@@ -188,6 +202,13 @@ sub run {
                 my $code = _httpCode($resp);
                 my $err  = eval { $resp->error } // 'no response';
 
+                # It answered, but with a web page: the plugin's own requests are being
+                # held up the same way, so this is never an 'ok'.
+                if (ref $resp && $resp->isa(API_PKG . '::CheckPage')) {
+                    $settle->('warn', $code, 'busy - answered with its browser check');
+                    return;
+                }
+
                 # An HTTP status means the host answered — that IS reachability,
                 # even when the status is an error. Only a missing status is a
                 # network-level failure, and the distinction is the whole point.
@@ -210,8 +231,15 @@ sub run {
             if ($queued) {
                 # $started is set when the queue actually sends, so the row reports
                 # its round trip rather than its wait in the queue.
-                API_PKG->mbGet($t->{url}, $okcb, $errcb, timeout => PROBE_TIMEOUT, front => 1,
-                               onSend => sub { $started = Time::HiRes::time(); $sent[$i] = 1 });
+                # `deadline`: a retry that could only be answered after the report closes
+                # answers no one; the row then reads HTTP 503, not 'timed out' (1.0.53).
+                # `expires`: a probe still queued then is never sent (1.0.55); the row
+                # reads "not probed", and the warm's own lookups go out first.
+                # `once`: a ListenBrainz probe is sent once and reports what came back.
+                API_PKG->$queue($t->{url}, $okcb, $errcb, timeout => PROBE_TIMEOUT, front => 1,
+                                deadline => $closesAt - RETRY_MARGIN, expires => $closesAt,
+                                once => 1, headers => [ %{ $t->{headers} || {} } ],
+                                onSend => sub { $started = Time::HiRes::time(); $sent[$i] = 1 });
                 return;
             }
             $started = Time::HiRes::time();
@@ -250,7 +278,10 @@ sub _targets {
     # MusicBrainz is backing off after refusing this server (503). A probe sent now
     # would only wait in the queue past this report's deadline and read "timed out",
     # which hides the actual finding — so say it instead. Past the normal 1.1s gap.
-    my $mbHold = ($mbPublic && API_PKG->can('mbQueueWait')) ? API_PKG->mbQueueWait : 0;
+    # BACK-OFF ONLY (1.0.53). The queue's own wait also counts the courtesy gap and a
+    # busy refusal's own short retry wait, and read as a refusal those blamed this
+    # server for MusicBrainz's global limiter.
+    my $mbHold = ($mbPublic && API_PKG->can('mbBackoffWait')) ? API_PKG->mbBackoffWait : 0;
     my $mbPreset = $mbHold > 2
         ? [ 'warn', sprintf('MusicBrainz is refusing this server right now (503); the plugin is '
                           . 'backing off for %ds - not probed', int($mbHold + 0.5)) ]
@@ -265,15 +296,14 @@ sub _targets {
     # it still proves reachability. That second case is what keeps this row
     # meaningful after the token-free work lands.
     if (length $token) {
-        (my $safe = $token) =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X",ord($1))/ge;
         push @t, {
             key  => 'listenbrainz',
             name => 'ListenBrainz',
-            url  => API_PKG->baseUrl . '/1/validate-token?token=' . $safe,
-            # REDACTED — the raw URL above carries the token and must never
-            # leave this sub.
-            display => API_PKG->baseUrl . '/1/validate-token?token=***',
-            headers => $json,
+            # The token is a header, not a URL parameter: LMS core logs a failed
+            # request's URI, and the URL is also shown in the report.
+            url  => API_PKG->baseUrl . '/1/validate-token',
+            headers => { Authorization => "Token $token" },
+            queue   => 'lbGet',
             check   => sub {
                 my ($content) = @_;
                 my $d = eval { from_json($content) };
@@ -289,27 +319,38 @@ sub _targets {
             key         => 'listenbrainz',
             name        => 'ListenBrainz',
             url         => API_PKG->baseUrl . '/1/validate-token',
-            headers     => $json,
+            queue       => 'lbGet',
             # No token to check, so any HTTP answer is the whole finding.
             answered_ok => 1,
             check       => sub { ('ok', 'reachable (no token set)') },
         };
     }
 
-    # --- ListenBrainz Labs (similar-artists; drives the DSTM radio) ---------
-    push @t, {
-        key     => 'lb_labs',
-        name    => 'ListenBrainz Labs',
-        url     => API_PKG->labsUrl . '/similar-artists/json?artist_mbids='
-                 . API_PKG->mbProbeMbid . '&algorithm=' . API_PKG->similarAlgo,
-        headers => $json,
-        check   => sub {
-            my ($content) = @_;
-            my $d = eval { from_json($content) };
-            return ('warn', 'answered, but not JSON') if $@;
-            return ('ok', 'reachable');
-        },
-    };
+    # --- LB Radio (the Radio mixer's tracks; needs the token) ----------------
+    my $radioUrl = API_PKG->lbRadioUrl([ API_PKG->mbProbeMbid ]);
+    if (length $token) {
+        push @t, {
+            key     => 'lb_radio',
+            name    => 'LB Radio',
+            url     => $radioUrl,
+            headers => { Authorization => "Token $token" },
+            queue   => 'lbGet',
+            check   => sub {
+                my ($content) = @_;
+                my $d = eval { from_json($content) };
+                return ('warn', 'answered, but not JSON') if $@;
+                return ('ok', 'reachable');
+            },
+        };
+    }
+    else {
+        push @t, {
+            key  => 'lb_radio',
+            name => 'LB Radio',
+            url  => $radioUrl,
+            skip => 'no token set (the Radio mixer plays from Recommended)',
+        };
+    }
 
     # --- MusicBrainz identity ----------------------------------------------
     # Asserting the NAME is what separates "MusicBrainz answered" from "something
@@ -319,7 +360,7 @@ sub _targets {
         name    => "MusicBrainz ($mbWhat)",
         url     => $mbBase . 'artist/' . API_PKG->mbProbeMbid . '?fmt=json',
         headers => $ua,
-        mb_queue => $mbPublic,
+        queue   => $mbPublic ? 'mbGet' : undef,
         ($mbPreset ? (preset => $mbPreset) : ()),
         check   => sub {
             my ($content) = @_;
@@ -341,7 +382,7 @@ sub _targets {
         name    => 'MusicBrainz search index',
         url     => $mbBase . 'artist/?query=' . API_PKG->mbProbeName . '&fmt=json',
         headers => $ua,
-        mb_queue => $mbPublic,
+        queue   => $mbPublic ? 'mbGet' : undef,
         ($mbPreset ? (preset => $mbPreset) : ()),
         check   => sub {
             my ($content) = @_;

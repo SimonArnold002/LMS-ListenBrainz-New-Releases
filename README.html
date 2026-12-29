@@ -114,9 +114,9 @@
 
 <header class="hero">
   <h1>ListenBrainz Fresh Releases — LMS Plugin</h1>
-  <p class="tagline">A plugin for <strong>Lyrion Music Server (LMS)</strong> built around <a href="https://listenbrainz.org">ListenBrainz</a>. It browses newly released albums (a personalised feed plus the global feed), turns your ListenBrainz playlists and recommendations into playable music, and adds rich release detail pages with artist bios and one-tap streaming. <strong>No ListenBrainz API token needed</strong> — your username unlocks every personalised feature; a token only adds the <strong>Recommended</strong> list under People You Follow.</p>
+  <p class="tagline">A plugin for <strong>Lyrion Music Server (LMS)</strong> built around <a href="https://listenbrainz.org">ListenBrainz</a>. It browses newly released albums (a personalised feed plus the global feed), turns your ListenBrainz playlists and recommendations into playable music, and adds rich release detail pages with artist bios and one-tap streaming. Your ListenBrainz <strong>username</strong> is all it needs; an optional API token adds the <strong>Recommended</strong> list under People You Follow and the <strong>ListenBrainz Radio</strong> mixer.</p>
   <div class="badges">
-    <span class="badge accent">v1.0.37</span>
+    <span class="badge accent">v1.0.57</span>
     <span class="badge">LMS 9.0.0+</span>
     <span class="badge">Material Skin</span>
     <span class="badge">Powered by ListenBrainz</span>
@@ -137,7 +137,7 @@
 <div class="card"><h4>Release detail pages</h4><p>Streaming matches, artist photo + biography, tracklist, genres, MusicBrainz link</p></div>
 <div class="card"><h4>Created-for-You Playlists</h4><p>Your Weekly Jams / Exploration / Daily Jams as Play-all lists</p><span class="needs">Needs: ListenBrainz username</span></div>
 <div class="card"><h4>People You Follow <em>(optional)</em></h4><p>What the people you follow are playing — trending tracks &amp; albums — plus their recommendations</p><span class="needs">Needs: ListenBrainz username (token only for the Recommended list)</span></div>
-<div class="card"><h4>Don't Stop The Music</h4><p>Two auto-DJ mixers (Radio + Recommended)</p><span class="needs">Needs: ListenBrainz username</span></div>
+<div class="card"><h4>Don't Stop The Music</h4><p>Two auto-DJ mixers (Radio + Recommended)</p><span class="needs">Needs: ListenBrainz username (token for Radio)</span></div>
 <div class="card"><h4>Streaming playback</h4><p>Play matched albums/tracks on your services</p><span class="needs">Needs: Qobuz / Tidal / Bandcamp / Deezer / Spotify (Spotty) plugin</span></div>
 <div class="card"><h4>Artist bios + photos</h4><p>On the detail page and behind "Read more"</p><span class="needs">Needs: MAI plugin</span></div>
 <div class="card"><h4>Albums / Singles &amp; EPs</h4><p>Flip either feed between full releases and singles/EPs, from the list itself</p></div>
@@ -151,9 +151,9 @@
 <ul>
 <li><strong>LMS / Lyrion Music Server 9.0.0+</strong> (tested with Material Skin).
 </li>
-<li>A <strong>ListenBrainz account</strong> for anything personalised (For You, Playlists, People You Follow, Don't Stop The Music) — just the <strong>username</strong>, no API token. The global <em>All Releases</em> feed needs nothing at all. The For You feed only reflects artists you've actually submitted listens for.
+<li>A <strong>ListenBrainz account</strong> for anything personalised (For You, Playlists, People You Follow, Don't Stop The Music) — just the <strong>username</strong>. The global <em>All Releases</em> feed needs nothing at all. The For You feed only reflects artists you've actually submitted listens for.
 </li>
-<li>An <strong>API token is optional</strong> and adds exactly one thing: the <strong>Recommended</strong> list under People You Follow, which reads your private ListenBrainz feed. Everything else uses public endpoints. Your token is on your <a href="https://listenbrainz.org/settings/">ListenBrainz settings page</a>.
+<li>An <strong>API token is optional</strong> and adds two things: the <strong>Recommended</strong> list under People You Follow, and the <strong>ListenBrainz Radio</strong> mixer in Don't Stop The Music. Your token is on your <a href="https://listenbrainz.org/settings/">ListenBrainz settings page</a>.
 </li>
 <li><strong>Optional add-ons</strong> the plugin uses when present:
 <ul>
@@ -164,7 +164,7 @@
 <li>A <strong>local MusicBrainz mirror</strong> → faster, un-throttled lookups (auto-detected on the same machine, or set in Settings).
 </li></ul>
 </li>
-<li><strong>Last.fm is built in</strong> — there's no key to get or enter. It fills in genre labels that MusicBrainz doesn't have yet (common for brand-new releases) and gives the ListenBrainz Radio a second source of similar artists.
+<li><strong>Last.fm is built in</strong> — there's no key to get or enter. It fills in genre labels that MusicBrainz doesn't have yet (common for brand-new releases) and helps ListenBrainz Radio find similar artists for little-known ones.
 </li></ul>
 <p>Every optional integration degrades gracefully — if it isn't there, that part of the UI simply hides itself.</p>
 </section>
@@ -180,7 +180,7 @@
 <ol>
 <li>Open <strong>Settings → Advanced → ListenBrainz Fresh Releases</strong> (also linked from the plugin menu as <strong>Plugin Settings</strong>).
 </li>
-<li>Enter your <strong>ListenBrainz username</strong> — that alone enables every personalised feature. No token needed — add your <strong>API token</strong> <em>(optional)</em> only if you also want the <strong>Recommended</strong> list under People You Follow; it adds nothing else.
+<li>Enter your <strong>ListenBrainz username</strong> — add your <strong>API token</strong> <em>(optional)</em> as well for the <strong>Recommended</strong> list under People You Follow and the <strong>ListenBrainz Radio</strong> mixer.
 </li>
 <li><em>(Optional)</em> Set <strong>Streaming Services</strong> priorities if you have Qobuz/Tidal/Bandcamp/Deezer/Spotify.
 </li>
@@ -239,17 +239,17 @@
 <h3>Don't Stop The Music</h3>
 <p>Two auto-DJ mixers keep the queue going when it runs low. Pick one as your player's <strong>Don't Stop The Music</strong> source (LMS/Material player settings):</p>
 <ul>
-<li><strong>ListenBrainz Radio</strong> — seeds from the track you're playing and evolves outward through similar artists, so the music flows rather than loops. A new album by a different artist reseeds it. (If ListenBrainz has no similar artists for the seed, it falls back to Last.fm's similar artists before anything else.)
+<li><strong>ListenBrainz Radio</strong> <em>(needs your token)</em> — plays ListenBrainz's own radio for the artist you're listening to, then moves on from where the music has got to. Put something else on and it follows that instead. Without a token it plays your recommendations.
 </li>
 <li><strong>ListenBrainz Recommended for You</strong> — plays from your personalised recommendations.
 </li></ul>
-<p>Both prefer a copy from <strong>your own library</strong> when you have it (otherwise stream), spread the selection across many artists, and <strong>never repeat a track within a session</strong>.</p>
+<p>Both prefer a copy from <strong>your own library</strong> when you have it (otherwise stream), and <strong>never repeat a track within a session</strong>.</p>
 <h3>Block artists</h3>
 <p><strong>Block this artist</strong> on any detail page hides every release by that artist from all feeds. Manage and <strong>Unblock</strong> them in the <strong>Blocked Artists</strong> settings section. (It's a local filter — no ListenBrainz account needed, and it takes effect on the next browse.)</p>
 <h3>Material home shelves</h3>
 <p>The plugin adds <strong>New Releases for You</strong>, <strong>Playlists</strong> and <strong>All Releases</strong> rows to the Material home screen. Enable them via Material's <strong>Customize home menu</strong>. <em>(Material caches the available rows in your browser — if a new one doesn't show, hard-refresh with Ctrl/Cmd-Shift-R.)</em></p>
 <h3>Connection check</h3>
-<p>If a feed is empty or your token doesn't seem to work, open <strong>Settings → Connection Check</strong> and press <strong>Run connection check</strong>. It tries every service the plugin depends on — ListenBrainz and ListenBrainz Labs, MusicBrainz (or your own mirror) and its search index, the LMS-community API, the Cover Art Archive, Last.fm, and MuSpy if you use it — <strong>from the machine running Lyrion</strong>, and reports each one with how long it took and what came back. The <strong>Check token</strong> button next to the token field runs the same check and shows the answer beside the field.</p>
+<p>If a feed is empty or your token doesn't seem to work, open <strong>Settings → Connection Check</strong> and press <strong>Run connection check</strong>. It tries every service the plugin depends on — ListenBrainz and its LB Radio, MusicBrainz (or your own mirror) and its search index, the LMS-community API, the Cover Art Archive, Last.fm, and MuSpy if you use it — <strong>from the machine running Lyrion</strong>, and reports each one with how long it took and what came back. The <strong>Check token</strong> button next to the token field runs the same check and shows the answer beside the field.</p>
 <p>That matters because it tests the connection the plugin actually uses. A check running in your web browser can fail for reasons that have nothing to do with the server — an ad-blocker, a Pi-hole, a proxy, a guest-network sign-in page — and tell you nothing useful.</p>
 <p>If MusicBrainz is refusing the server for making too many requests, its rows say so and show how long the plugin is backing off, rather than timing out. Right after a restart the server is busy with its own start-up work for a few minutes, so a check run then can be slow or time out — run it again once things settle.</p>
 <p>Use <strong>Copy report</strong> if you're asking for help; it never contains your token. The check reads your <strong>saved</strong> settings, so save the page first if you've just edited one.</p>
@@ -266,7 +266,7 @@
 </tr></thead>
 <tbody>
 <tr><td>ListenBrainz Username</td><td><em>(empty)</em></td><td>Needed for For You, Playlists, People You Follow, Don't Stop The Music</td></tr>
-<tr><td>User Token <em>(optional)</em></td><td><em>(empty)</em></td><td>Only adds the <strong>Recommended</strong> list under People You Follow (private feed). From listenbrainz.org/settings/. <strong>Check token</strong> tests it</td></tr>
+<tr><td>User Token <em>(optional)</em></td><td><em>(empty)</em></td><td>Adds the <strong>Recommended</strong> list under People You Follow and the <strong>ListenBrainz Radio</strong> mixer. From listenbrainz.org/settings/. <strong>Check token</strong> tests it</td></tr>
 <tr><td>Find on Streaming Services</td><td><strong>On</strong></td><td>Show playable Qobuz/Tidal/Bandcamp/Deezer/Spotify matches on detail pages</td></tr>
 <tr><td>Show "People You Follow" section</td><td><strong>On</strong></td><td>Turn the whole People You Follow section (trending tracks &amp; albums, recommendations) off to skip all its calls, caching and warming</td></tr>
 <tr><td>Prefer Tracks from My Library</td><td><strong>On</strong></td><td>Use your own copy (by MusicBrainz ID, then artist + title) before streaming — for Playlists and Don't Stop The Music</td></tr>

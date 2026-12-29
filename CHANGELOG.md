@@ -3,6 +3,25 @@
 All notable changes to **ListenBrainz Fresh Releases** are listed here.
 Versions follow `MAJOR.MINOR.PATCH`.
 
+## 1.0.57 — 2026-12-29
+
+ListenBrainz Radio now plays ListenBrainz's own radio, the plugin copes with ListenBrainz's new limits, and the settings page can be saved in every web skin.
+
+### Improvements
+- **ListenBrainz Radio plays ListenBrainz's own radio.** ListenBrainz stopped giving out artists' top tracks without a token, so the Don't Stop The Music radio had fallen back to playing your recommendations. It now asks ListenBrainz for a ready-made list for the artist you're playing and works through it before asking for another. Put something else on and it follows that instead. **It needs your ListenBrainz API token** in Settings; without one it plays your recommendations.
+- **Works within ListenBrainz's limits.** ListenBrainz now sometimes answers with a "Verifying your browser" page instead of data, which showed up as errors and empty lists. Every request now goes through one steady queue, that page is asked again, and the page you're opening goes first. If ListenBrainz still can't answer, the list says it's busy instead of looking empty.
+- **More matches for joint credits.** When a release credited to several artists isn't found on your services, each of the artists is searched as well, and a match found that way has to be the right size — a single no longer matches the album of the same name.
+- **Covers for the newest releases.** The Cover Art Archive has no small versions of recently uploaded covers, so those rows showed no artwork. The plugin now makes the small cover itself from the original, and a slow cover no longer holds up the page.
+- **MusicBrainz being busy is no longer the end of it.** A lookup turned away because MusicBrainz is overloaded is tried again.
+- **Connection Check** tests LB Radio in place of ListenBrainz Labs, which is no longer used.
+
+### Fixes
+- **The settings page can be saved in LMS's Default web interface.** Opened from the plugin's own menu there, it had no Save button.
+- **Settings opened from the plugin in Material** now looks and works the same as from Material's own settings, with Save in view.
+- **Long-running servers no longer slowly gain memory** from the plugin's searches and playlist matching.
+- **A lost reply no longer stalls the overnight preparation** or the building of Trending Tracks.
+- **Check token** no longer puts your token in the web address it calls.
+
 ## 1.0.37 — 2026-10-16
 
 The server no longer freezes while new cover art loads, covers are smaller and pre-loaded the way Material shows them, and Trending Tracks keeps its album ranking when ListenBrainz is busy.

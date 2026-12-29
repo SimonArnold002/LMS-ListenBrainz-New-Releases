@@ -153,9 +153,9 @@ my %INFLIGHT;   # memo key => [ { onDone, onError }, ... ] waiting on the in-fli
 # for the case no release path can cover (a callback that never arrives at all).
 # Same shape, and the same reasoning, as Browse's BUILDING_MAX.
 #
-# Comfortably clear of a legitimate run: SimpleAsyncHTTP guarantees a callback by
-# FEED_TIMEOUT, and the ingest behind it hands back its refusal verdict
-# synchronously, so claim-to-fanout cannot exceed one timeout plus one turn.
+# Counted from the moment the request is SENT, not from the ask: it may wait its turn
+# in the ListenBrainz queue first. An answer comes by FEED_TIMEOUT, and the ingest
+# behind it is synchronous, so this is comfortably clear of a legitimate run.
 my %INFLIGHT_TIMER;
 use constant INFLIGHT_MAX => 3 * FEED_TIMEOUT;
 
@@ -511,7 +511,6 @@ sub _secsUntilNextWeeklyRefresh {
 }
 
 use constant BASE_URL        => 'https://api.listenbrainz.org';
-use constant LABS_URL        => 'https://labs.api.listenbrainz.org';
 use constant CAA_BASE_URL    => 'https://coverartarchive.org/release/';
 # Cover Art Archive also serves art keyed by a release-GROUP MBID at a different
 # path. MuSpy only gives release-group MBIDs (no release-level MBID / caa_id), so
@@ -638,14 +637,14 @@ sub _mbThrottled {
 # to stop. The per-pass cap was standing in for both, which is why it had to be
 # set so low that the feed could never be prepared.
 #
-# The deadline is SHARED, like the ListenBrainz one (_lbWait): concurrent callers
+# The deadline is SHARED: concurrent callers
 # must back off TOGETHER, or the ones that did not personally see the 429 keep
 # hammering and hold the limit open.
 use constant HOSTED_BACKOFF_START => 5;
 use constant HOSTED_BACKOFF_MAX   => 30;
 
-# A RETRY THAT NEVER GIVES UP IS A HANG, NOT A RETRY. The ListenBrainz side has
-# capped its 429 retries at LB_RETRY_MAX since it was written; this side did not,
+# A RETRY THAT NEVER GIVES UP IS A HANG, NOT A RETRY. The ListenBrainz side
+# always capped its 429 retries; this side did not,
 # so a sustained 429 rescheduled _hostedGet for ever and $onMiss was never called.
 # That is not merely a slow lookup: DSTM::_resolveArtistMbids pumps one artist at a
 # time waiting on getArtistMbidByName's callback — so one wedged lookup stalls the
@@ -680,7 +679,7 @@ sub _hostedIsRateLimited {
 sub _hostedNoteLimit {
     $hostedDelay = $hostedDelay ? $hostedDelay * 2 : HOSTED_BACKOFF_START;
     $hostedDelay = HOSTED_BACKOFF_MAX if $hostedDelay > HOSTED_BACKOFF_MAX;
-    # A DEADLINE ONLY EVER MOVES OUT, NEVER IN — the same guard _lbNoteLimit has.
+    # A DEADLINE ONLY EVER MOVES OUT, NEVER IN — the same guard _lbPause has.
     # The deadline is shared but the curve is reset by ANY success, so a plain
     # assignment lets a later 429 shorten a window still in force: A is limited at
     # the 30s cap (busy until T+30), B succeeds at T+1 and zeroes the curve, C is
@@ -787,6 +786,9 @@ sub _hostedSend {
     my $release = sub {
         return if $settled++;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+        # killSpecific frees only LMS's own copy of the watcher; ours (captured here and
+        # by the watchdog sub) closes a cycle that kept every request's job alive.
+        undef $watchdog;
         $hostedInFlight = 0;
         _hostedPump();
     };
@@ -911,23 +913,28 @@ sub autodetectMirror {
     return $cb->() if defined $cache->get(MB_AUTO_KEY);
 
     my $i = 0;
+    # $try holds itself (the 1.0.43 class): released at both ends of the chain, and
+    # every call inside it guarded, so a stray answer after the end is a no-op.
     my $try; $try = sub {
         if ($i >= @MB_AUTO_CANDIDATES) {
+            undef $try;
             eval { $cache->set(MB_AUTO_KEY, '', MB_AUTO_TTL); 1 };   # none; don't re-probe today
             return $cb->();
         }
         my $base = $MB_AUTO_CANDIDATES[$i++];
         Slim::Networking::SimpleAsyncHTTP->new(
             sub {
+                return unless $try;   # the chain already ended
                 my $data = eval { from_json(shift->content) };
                 if (!$@ && ref $data eq 'HASH' && ($data->{name} // '') eq MB_PROBE_NAME) {
+                    undef $try;
                     eval { $cache->set(MB_AUTO_KEY, $base, MB_AUTO_TTL); 1 };
                     $log->info("Auto-detected local MusicBrainz mirror: $base");
                     return $cb->();
                 }
-                $try->();   # answered but not MusicBrainz -> next candidate
+                $try->() if $try;   # answered but not MusicBrainz -> next candidate
             },
-            sub { $try->() },   # unreachable / error -> next candidate
+            sub { $try->() if $try },   # unreachable / error -> next candidate
             { timeout => 3 }
         )->get($base . 'artist/' . MB_PROBE_MBID . '?fmt=json',
                'Accept' => 'application/json', 'User-Agent' => USER_AGENT());
@@ -1037,8 +1044,7 @@ sub getFreshReleasesForUser {
         BASE_URL, $safe_user, $sort, $past, $future, $days);
 
     # Token is optional here — sent only when set, like getFollowing/getUserStats.
-    my @headers = ('Accept' => 'application/json');
-    push @headers, ('Authorization' => "Token $token") if $token;
+    my @headers = $token ? ('Authorization' => "Token $token") : ();
 
     my ($stored, $stale) = _feedFromStore($feed, $from, $to, 1);
     if ($stored && !$force) {
@@ -1049,7 +1055,7 @@ sub getFreshReleasesForUser {
     }
 
     _fetchReleaseFeed(feed => $feed, url => $url, headers => \@headers, memoKey => $memoKey,
-                      from => $from, to => $to, label => 'for-you',
+                      from => $from, to => $to, label => 'for-you', front => !$force,
                       onDone => $args{onDone}, onError => $args{onError});
 }
 
@@ -1131,7 +1137,7 @@ sub getFreshReleasesAll {
     }
 
     _fetchReleaseFeed(feed => $feed, url => $url, memoKey => $memoKey,
-                      from => $from, to => $to, label => 'all releases',
+                      from => $from, to => $to, label => 'all releases', front => !$force,
                       onDone => $args{onDone}, onError => $args{onError});
 }
 
@@ -1256,6 +1262,7 @@ sub _fetchReleaseFeed {
     }
     elsif (my $waiters = $INFLIGHT{$ikey}) {
         push @$waiters, { onDone => $p{onDone}, onError => $p{onError} };
+        _lbPromote($p{url}) if $p{front};
         $log->info("feed '$feed' already being fetched — waiting on it ("
                  . scalar(@$waiters) . " waiting)");
         return;
@@ -1294,7 +1301,8 @@ sub _fetchReleaseFeed {
         }
     };
 
-    # Arm the leak watchdog now $fanout exists to do the releasing. It answers the
+    # The leak watchdog, armed each time the request is sent: the time it spends in
+    # the ListenBrainz queue does not count. It answers the
     # parked waiters rather than merely dropping the key — a waiter freed without a
     # callback is still a browse that never renders, which is the very thing being
     # prevented.
@@ -1306,7 +1314,8 @@ sub _fetchReleaseFeed {
     # fetch would suppress every future revalidation of that feed for the life of the
     # process — THIS fetch's claim only, so a healthy sibling on another $ikey keeps its
     # own and is not stranded unguarded by its neighbour's timeout.
-    eval {
+    my $armWatchdog = sub {
+        Slim::Utils::Timers::killSpecific($INFLIGHT_TIMER{$ikey}) if $INFLIGHT_TIMER{$ikey};
         $INFLIGHT_TIMER{$ikey} = Slim::Utils::Timers::setTimer(
             undef, Time::HiRes::time() + INFLIGHT_MAX, sub {
                 return unless $INFLIGHT{$ikey};
@@ -1316,7 +1325,6 @@ sub _fetchReleaseFeed {
                 $unclaim->();
                 $fanout->('onError', 'ListenBrainz feed fetch did not complete');
             });
-        1;
     };
 
     my $done = sub {
@@ -1388,7 +1396,7 @@ sub _fetchReleaseFeed {
 
     $log->info("Fetching $p{label}: $p{url}" . ($bg ? ' (revalidating behind the render)' : ''));
 
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    _lbGet($p{url},
         sub {
             my $resp = shift;
             _handleResponse($resp,
@@ -1408,10 +1416,11 @@ sub _fetchReleaseFeed {
             );
         },
         sub { $failed->(shift) },
-        { timeout => FEED_TIMEOUT }
+        timeout => FEED_TIMEOUT,
+        headers => $p{headers},
+        front   => $p{front},
+        onSend  => $armWatchdog,
     );
-
-    $http->get($p{url}, @{ $p{headers} || ['Accept' => 'application/json'] });
 }
 
 sub _ingestNoteFailure {
@@ -1774,10 +1783,7 @@ sub getCreatedForPlaylists {
 
     $log->info("Fetching created-for playlists: $url");
 
-    my @headers = ('Accept' => 'application/json');
-    push @headers, ('Authorization' => "Token $token") if $token;
-
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    _lbGet($url,
         sub {
             my $resp = shift;
             my $data = eval { from_json($resp->content) };
@@ -1802,10 +1808,10 @@ sub getCreatedForPlaylists {
             $args{onDone}->($playlists);
         },
         sub { _feedError(shift, $fbKey, $args{onDone}, $args{onError}) },
-        { timeout => FEED_TIMEOUT }
+        timeout => FEED_TIMEOUT,
+        headers => $token ? ['Authorization' => "Token $token"] : [],
+        front   => !$args{force},
     );
-
-    $http->get($url, @headers);
 }
 
 # Normalise the createdfor response into a newest-first arrayref of
@@ -1850,7 +1856,7 @@ sub _parsePlaylistList {
 # contents are immutable for a given last_modified, so cache long once found.
 # ---------------------------------------------------------------------------
 sub getPlaylistTracks {
-    my ($class, $mbid, $lastModified, $onDone, $onError) = @_;
+    my ($class, $mbid, $lastModified, $onDone, $onError, %opt) = @_;
 
     unless ($mbid) {
         $onError->('No playlist MBID') if ref $onError eq 'CODE';
@@ -1869,7 +1875,7 @@ sub getPlaylistTracks {
 
     $log->info("Fetching playlist tracks: $url");
 
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    _lbGet($url,
         sub {
             my $resp = shift;
             my $data = eval { from_json($resp->content) };
@@ -1885,10 +1891,8 @@ sub getPlaylistTracks {
             $onDone->($tracks);
         },
         sub { _handleError(shift, $onError) },
-        { timeout => 15 }
+        front => $opt{front},
     );
-
-    $http->get($url, 'Accept' => 'application/json', 'User-Agent' => USER_AGENT);
 }
 
 # Normalise playlist.track[] into an arrayref of
@@ -1957,7 +1961,7 @@ sub getFollowFeed {
 
     $log->info("Fetching follow feed: $url");
 
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    _lbGet($url,
         sub {
             my $resp = shift;
             my $data = eval { from_json($resp->content) };
@@ -1974,12 +1978,9 @@ sub getFollowFeed {
             $args{onDone}->($tracks);
         },
         sub { _feedError(shift, $fbKey, $args{onDone}, $args{onError}) },
-        { timeout => FEED_TIMEOUT }
-    );
-
-    $http->get($url,
-        'Authorization' => "Token $token",
-        'Accept'        => 'application/json',
+        timeout => FEED_TIMEOUT,
+        headers => ['Authorization' => "Token $token"],
+        front   => !$args{force},
     );
 }
 
@@ -2078,10 +2079,7 @@ sub getRecommendations {
 
     $log->info("Fetching recommendations: $url");
 
-    my @headers = ('Accept' => 'application/json', 'User-Agent' => USER_AGENT);
-    push @headers, ('Authorization' => "Token $token") if $token;
-
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    _lbGet($url,
         sub {
             my $resp = shift;
             # 204 No Content (recs not generated yet) → empty content; treat as no recs.
@@ -2105,10 +2103,8 @@ sub getRecommendations {
             $onDone->(\@ids);
         },
         sub { _handleError(shift, $onError) },
-        { timeout => 15 }
+        headers => $token ? ['Authorization' => "Token $token"] : [],
     );
-
-    $http->get($url, @headers);
 }
 
 # ---------------------------------------------------------------------------
@@ -2208,26 +2204,7 @@ sub getRecordingMetadata {
     # Best-effort enrichment: onDone-ALWAYS. A failed/partial fetch resolves onDone with
     # whatever was gathered (cached soft-hit fallbacks included) rather than an error path —
     # a metadata gap must degrade to "no year yet", never stall the async chain. (No onError.)
-    #
-    # wait_until => EPOCH — THE WEEKLY TRACKS LOOKUP ONLY (Browse::_resolveTrending's
-    # recording map and its $fillMeta). Every other caller passes nothing and gets the
-    # behaviour this function has always had: no wait, a refused chunk logged and skipped.
-    #
-    # With a window, the call follows ListenBrainz's back-off up to that moment and no
-    # further. It waits out the shared deadline the other ListenBrainz callers set
-    # (_lbWait), and a chunk refused with a 429 is sent again after the server's stated
-    # reset (_lbResetIn, reading X-RateLimit-Reset-In off the HTTP::Response LMS passes
-    # as the error callback's third argument), up to LB_RETRY_MAX. A wait that would
-    # end past the window is not taken: the chunk is then sent, or dropped, exactly as
-    # without one.
-    #
-    # IT READS THE SHARED DEADLINE BUT NEVER WRITES IT. The callers that honour it (the
-    # genre fill, the follower stats, the album tracklist) would otherwise wait on a
-    # refusal only this lookup met; the genre warm can be running beside the Weekly Tracks
-    # build. They find a spent window themselves, as they always have. Seen live
-    # 2026-10-14: five chunks refused in 0.6 s on the Weekly Tracks map (ledger
-    # `getRecordingMetadata HAS NO 429 BACK-OFF`).
-    my $until = $opt{wait_until};
+    # front => 1: a page is waiting for this lookup.
 
     my @all = grep { $_ } @{ $mbids || [] };
     unless (@all) { $onDone->({}); return; }
@@ -2258,24 +2235,12 @@ sub getRecordingMetadata {
     my @chunks;
     push @chunks, [ splice(@need, 0, METADATA_CHUNK) ] while @need;
 
+    # One chunk at a time. $next holds itself, so the empty queue lets go of it; Perl
+    # keeps a running closure alive until it returns.
     my $next;
     $next = sub {
-        my ($attempt) = @_;
-        $attempt ||= 1;
         my $chunk = shift @chunks;
-        unless ($chunk) { $onDone->(\%meta); return; }
-
-        # wait_until only: another caller's deadline is waited out when it ends inside
-        # the window. The chunk goes back to the head of the queue meanwhile.
-        if (defined $until) {
-            my $wait = _lbWait();
-            if ($wait > 0 && Time::HiRes::time() + $wait <= $until) {
-                unshift @chunks, $chunk;
-                Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $wait,
-                                              sub { $next->($attempt) });
-                return;
-            }
-        }
+        unless ($chunk) { undef $next; $onDone->(\%meta); return; }
 
         my $csv = join(',', @$chunk);
         (my $safe = $csv) =~ s/([^A-Za-z0-9\-_.~,])/sprintf("%%%02X",ord($1))/ge;
@@ -2283,7 +2248,7 @@ sub getRecordingMetadata {
         # release_group_mbid). Space is %20-encoded in the query string.
         my $url = BASE_URL . '/1/metadata/recording/?inc=artist%20release&recording_mbids=' . $safe;
 
-        my $http = Slim::Networking::SimpleAsyncHTTP->new(
+        _lbGet($url,
             sub {
                 my $resp = shift;
                 my $data = eval { from_json($resp->content) };
@@ -2301,36 +2266,16 @@ sub getRecordingMetadata {
                         Plugins::ListenBrainzFreshReleases::DB::recPut($mk, %{ $fresh{$mk} });
                     }
                 }
-                $next->();
+                $next->() if $next;
             },
             # A failed chunk shouldn't sink the rest — log and continue with what we have.
             sub {
-                # ALL THREE ARGUMENTS. LMS calls back ($self, $error, $http->response): the
-                # 429's headers are on the HTTP::Response, the THIRD, never on $self, which
-                # SimpleAsyncHTTP fills only on a success (onBody). 1.0.35 read the reset off
-                # $self and so always waited the floor (Discography §A3 logs the same mistake).
-                my ($resp, undef, $res) = @_;
-                # wait_until only: a 429 is a chunk not yet tried. It is sent again after
-                # the stated reset when that wait ends inside the window. LB_RETRY_MAX()
-                # with parens: the constant is declared further down this file.
-                if (defined $until && _lbIsRateLimited($resp) && $attempt < LB_RETRY_MAX()) {
-                    my $in = _lbResetIn($res, $attempt);
-                    if (Time::HiRes::time() + $in <= $until) {
-                        $log->info(sprintf('Recording metadata rate-limited — backing off %.1fs (attempt %d)',
-                                           $in, $attempt)) if $log->is_info;
-                        unshift @chunks, $chunk;
-                        Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $in,
-                                                      sub { $next->($attempt + 1) });
-                        return;
-                    }
-                }
+                my $resp = shift;
                 $log->warn("Recording metadata chunk failed: " . ($resp->error // '?'));
-                $next->();
+                $next->() if $next;
             },
-            { timeout => 15 }
+            front => $opt{front},
         );
-
-        $http->get($url, 'Accept' => 'application/json', 'User-Agent' => USER_AGENT);
     };
     $next->();
 }
@@ -2407,114 +2352,167 @@ sub _mergeRecordingMetadata {
 # endpoint upstream. Coverage reproduced exactly: 5% release-group, 47% artist.
 
 # ---------------------------------------------------------------------------
-# ListenBrainz RATE LIMITING — shared deadline + retry with backoff.
+# THE ONE LISTENBRAINZ QUEUE. Every request to listenbrainz.org goes through _lbGet.
+# Nothing else in this plugin may contact it.
 #
-# MEASURED against the live API 2026-08-13: the metadata endpoint allows 30
-# requests per ~10-second window, and every response states the budget in
-# X-RateLimit-Remaining / X-RateLimit-Reset-In. Ten serial batches took it from 29
-# remaining to 20.
+# ListenBrainz allows an application one call per second and asks for a named
+# User-Agent, so the queue sends one request per LB_GAP and always sends our name.
 #
-# THAT BUDGET IS SHARED WITH EVERYTHING ELSE THE PLUGIN DOES — the feed fetches,
-# the playlist fetches, the follow/stats fan-out. Before this, a 429 was logged
-# ("RG metadata chunk failed: 429 TOO MANY REQUESTS") and the chunk was simply
-# abandoned: no retry, no backoff, and the genre fill silently lost those
-# releases. Observed five times in one boot window, because the genre warm fires
-# GENRE_CONCURRENCY chunks into the same bucket the feed is already using.
+# When it is busy, ListenBrainz answers some requests with a web page that checks
+# the browser instead of the data. The page usually clears within seconds, so the
+# queue pauses and asks again before it reports a failure.
 #
-# It matters far more now than it did: the daily warm covers the WHOLE feed (66
-# batches, not 12), so an unpaced burst is guaranteed to exhaust the window rather
-# than merely risking it.
-#
-# THE DEADLINE IS SHARED STATE, NOT PER-CALLER, and that is the point: concurrent
-# callers must back off TOGETHER rather than each discovering the limit for
-# itself. A caller that finds a deadline in force waits it out instead of adding
-# to the queue that caused it.
-#
-# ONE DELIBERATE EXCEPTION: getRecordingMetadata's `wait_until` caller (the Weekly
-# Tracks lookup) READS the deadline but never writes it (_lbResetIn, not
-# _lbNoteLimit), so its refusals cannot make these callers wait. See that sub.
-# The deadline itself is the floor (2 s, then 4 s), not the server's stated reset:
-# see _lbNoteLimit.
+# Several requests may be waiting for their answers at once: only the sending is
+# spaced out, so one slow answer does not hold up a page.
 # ---------------------------------------------------------------------------
-use constant LB_RETRY_MAX     => 3;    # attempts per chunk, then give up as before
-use constant LB_BACKOFF_MIN   => 2;    # floor when the server states no reset time
-use constant LB_BACKOFF_CAP   => 30;   # never sit on a chunk longer than this
-my $_lbBusyUntil = 0;
+use constant LB_GAP          => 1.1;     # seconds between two sends
+use constant LB_CHECK_WAITS  => (2, 3);  # pause before each retry of a browser-check page
+use constant LB_LIMIT_TRIES  => 3;       # sends in all for a request refused with a 429
+use constant LB_LIMIT_WAIT   => 10;      # pause after a 429 that names no time
+use constant LB_LIMIT_MAX    => 30;      # longest pause a 429 can ask for
+use constant LB_WATCHDOG_PAD => 5;       # past the timeout, a request counts as lost
+our @lbQueue;          # requests waiting to be sent; the front ones always lead
+our $lbNextAt = 0;     # no send before this moment
+our $lbTimer;
 
-# Seconds to wait before the next ListenBrainz request may go out, 0 when clear.
-sub _lbWait {
+# Ask ListenBrainz for $url. $onOk and $onErr get what SimpleAsyncHTTP hands its
+# callbacks. One of them is always called, except for a request that expired unsent.
+# %opt:
+#   headers  extra headers (the token); Accept and our name are always sent
+#   timeout  seconds to wait for the answer (15)
+#   front    a page is waiting for this one request: send it before background work
+#   onSend   called each time the request is sent
+#   once     send it once, no retries (the connection check)
+#   expires  do not send after this moment
+sub _lbGet {
+    my ($url, $onOk, $onErr, %opt) = @_;
+    _lbEnqueue({ %opt, url => $url, ok => ($onOk || sub {}), err => ($onErr || sub {}),
+                 checks => 0, limits => 0 });
+    _lbPump();
+    return;
+}
+
+# Put a request in the queue: front ones before the others, and a retry ($again)
+# before the rest of its own kind.
+sub _lbEnqueue {
+    my ($job, $again) = @_;
+    my $fronts = grep { $_->{front} } @lbQueue;
+    my $at = $job->{front} ? ($again ? 0 : $fronts) : ($again ? $fronts : scalar @lbQueue);
+    splice @lbQueue, $at, 0, $job;
+    return;
+}
+
+# A page now waits for a request that was queued in the background: move it to the front.
+sub _lbPromote {
+    my ($url) = @_;
+    for my $i (0 .. $#lbQueue) {
+        next unless $lbQueue[$i]{url} eq $url;
+        return if $lbQueue[$i]{front};
+        my ($job) = splice @lbQueue, $i, 1;
+        $job->{front} = 1;
+        _lbEnqueue($job);
+        return;
+    }
+    return;
+}
+
+# Send the next request if its moment has come, and set the timer for the one after.
+sub _lbPump {
     my $now = Time::HiRes::time();
-    return $_lbBusyUntil > $now ? ($_lbBusyUntil - $now) : 0;
-}
-
-# Record a rate-limit deadline from a 429: the floor (LB_BACKOFF_MIN), grown by the
-# attempt, so 2 s then 4 s.
-#
-# IT DOES NOT HONOUR X-RateLimit-Reset-In, AND THAT IS NOW A DECISION (Simon,
-# 2026-10-15). Its three callers hand it the error callback's FIRST argument, the
-# SimpleAsyncHTTP object, which carries no headers on a failure (LMS puts them on the
-# HTTP::Response, the third), so the header read below always finds nothing. Passing
-# the response would make this SHARED deadline the real reset, up to 10 s and 20 s
-# on a second refusal, and every ListenBrainz caller waits on it: the release detail
-# page's tracklist among them, under a 10 s DETAIL_TIMEOUT. Only the Weekly Tracks
-# lookup follows the stated reset (_lbResetIn), inside its own window. The read is
-# left as it is: changing it would change the shared timing. _lbResetIn shares only
-# the FLOOR with it since 2026-10-16 (it takes a stated reset ungrown; see that sub);
-# tools/t_recmetabackoff.pl §13 pins each caller's timing on the real LMS callback.
-sub _lbNoteLimit {
-    my ($resp, $attempt) = @_;
-    my $in;
-    if (ref $resp && $resp->can('headers')) {
-        $in = eval { $resp->headers->header('X-RateLimit-Reset-In') };
+    @lbQueue = grep { !defined $_->{expires} || $now <= $_->{expires} } @lbQueue;
+    my $job;
+    if (@lbQueue && $lbNextAt <= $now) {
+        $job = shift @lbQueue;
+        $lbNextAt = $now + LB_GAP;
     }
-    $in = LB_BACKOFF_MIN unless defined $in && $in =~ /^\d+(?:\.\d+)?$/ && $in > 0;
-    # Grow with the attempt, so a limit that outlasts one window is not hammered.
-    $in *= $attempt if $attempt && $attempt > 1;
-    $in = LB_BACKOFF_CAP if $in > LB_BACKOFF_CAP;
-    my $until = Time::HiRes::time() + $in;
-    $_lbBusyUntil = $until if $until > $_lbBusyUntil;
-    return $in;
+    $lbTimer ||= Slim::Utils::Timers::setTimer(undef, $lbNextAt, sub { $lbTimer = undef; _lbPump() })
+        if @lbQueue;
+    _lbSend($job) if $job;
+    return;
 }
 
-# True when an HTTP failure is a rate limit rather than a real error. The error
-# string is used as well as the code because SimpleAsyncHTTP does not always
-# populate ->code on a failure — the same reason Diag::_httpCode digs into it.
+# Hold all sending for $secs seconds. A pause already running is never shortened.
+sub _lbPause {
+    my ($secs) = @_;
+    my $until = Time::HiRes::time() + $secs;
+    $lbNextAt = $until if $until > $lbNextAt;
+    return;
+}
+
+# Send one request and deal with its answer: data, a browser-check page, a refusal,
+# a failure, or nothing at all.
+sub _lbSend {
+    my ($job) = @_;
+    my $timeout = $job->{timeout} || 15;
+    my ($settled, $watchdog) = (0);
+    # True only for the first outcome of this send.
+    my $first = sub {
+        return 0 if $settled++;
+        Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+        undef $watchdog;   # the timer's sub holds this one: let go, or neither is freed
+        return 1;
+    };
+    my $retry = sub {
+        my ($secs, $why) = @_;
+        $log->info("ListenBrainz: $why, asking again in ${secs}s: $job->{url}");
+        _lbPause($secs);
+        _lbEnqueue($job, 1);
+        _lbPump();
+    };
+
+    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+        sub {
+            return unless $first->();
+            unless (_lbIsCheckPage($_[0])) { $job->{ok}->(@_); return }
+            my $wait = $job->{once} ? undef : (LB_CHECK_WAITS)[ $job->{checks}++ ];
+            if ($wait) { $retry->($wait, 'browser-check page'); return }
+            $log->warn("ListenBrainz: still a browser-check page, giving up: $job->{url}");
+            $job->{err}->(Plugins::ListenBrainzFreshReleases::API::CheckPage->new, 'browser check');
+        },
+        sub {
+            return unless $first->();
+            # The status and headers of a refusal are on the third argument.
+            my ($http, $error, $response) = @_;
+            if (!$job->{once} && _lbIsRateLimited($http, $error, $response)
+                && ++$job->{limits} < LB_LIMIT_TRIES) {
+                $retry->(_lbResetIn($response), 'too many requests');
+                return;
+            }
+            $job->{err}->(@_);
+        },
+        { timeout => $timeout }
+    );
+    $watchdog = Slim::Utils::Timers::setTimer(undef,
+        Time::HiRes::time() + $timeout + LB_WATCHDOG_PAD, sub {
+            return unless $first->();
+            $log->warn("ListenBrainz: no answer at all for $job->{url}");
+            $job->{err}->(Plugins::ListenBrainzFreshReleases::API::LostResponse->new, 'timed out');
+        });
+    $job->{onSend}->() if $job->{onSend};
+    $http->get($job->{url}, 'Accept' => 'application/json', 'User-Agent' => USER_AGENT,
+               @{ $job->{headers} || [] });
+    return;
+}
+
+# Is this answer a web page rather than data? JSON never starts with "<".
+sub _lbIsCheckPage {
+    my ($http) = @_;
+    return ($http->content // '') =~ /^\s*</ ? 1 : 0;
+}
+
+# Was the request refused for sending too many?
 sub _lbIsRateLimited {
-    my ($resp) = @_;
-    return 0 unless ref $resp;
-    my $code = eval { $resp->code } // '';
-    return 1 if $code && $code == 429;
-    my $err = eval { $resp->error } // '';
-    return $err =~ /\b429\b|too many requests/i ? 1 : 0;
+    my ($http, $error, $response) = @_;
+    return 1 if ref $response && ($response->code // 0) == 429;
+    return ($error // '') =~ /^429\b/ ? 1 : 0;
 }
 
-# The back-off for this refusal, WITHOUT recording it in the shared deadline. For
-# getRecordingMetadata's wait_until caller (the Weekly Tracks lookup), which follows
-# the back-off without making the other callers wait on a refusal only it met.
-# $resp is the HTTP::Response, the error callback's THIRD argument, so the server's
-# stated reset IS read here; undef (a timeout has none) takes the floor.
-#
-# A STATED RESET IS TAKEN AS IT IS, ON EVERY ATTEMPT; ONLY THE FLOOR GROWS (code review
-# 2026-10-16). X-RateLimit-Reset-In is the seconds until ListenBrainz's window rolls,
-# so once it has passed a fresh window is open, and a second refusal states that
-# window's reset afresh. Growing it by the attempt waited out a window already open:
-# a second 429 stating 9 s waited 18 s, which could end past the fan-out window, so
-# the chunk was dropped where 9 s would have fitted. The floor is a guess with nothing
-# stated, so it still grows (2 s, then 4 s). _lbNoteLimit keeps its own arithmetic,
-# by decision (its callers only ever reach its floor); tools/t_recmetabackoff.pl §10
-# pins the floor equal to it and a stated reset unchanged across attempts.
+# How long a refusal asks us to wait, in seconds.
 sub _lbResetIn {
-    my ($resp, $attempt) = @_;
-    my $in;
-    if (ref $resp && $resp->can('headers')) {
-        $in = eval { $resp->headers->header('X-RateLimit-Reset-In') };
-    }
-    unless (defined $in && $in =~ /^\d+(?:\.\d+)?$/ && $in > 0) {
-        $in = LB_BACKOFF_MIN;
-        $in *= $attempt if $attempt && $attempt > 1;
-    }
-    $in = LB_BACKOFF_CAP if $in > LB_BACKOFF_CAP;
-    return $in;
+    my ($response) = @_;
+    my $secs = ref $response ? $response->header('X-RateLimit-Reset-In') : undef;
+    $secs = LB_LIMIT_WAIT unless defined $secs && $secs =~ /^\d+(?:\.\d+)?$/ && $secs > 0;
+    return $secs > LB_LIMIT_MAX ? LB_LIMIT_MAX : $secs;
 }
 
 # Cache-only read of ONE release group's metadata. The bulk fetcher below has no
@@ -2587,33 +2585,19 @@ sub getReleaseGroupMetadata {
     my @chunks;
     push @chunks, [ splice(@need, 0, METADATA_CHUNK) ] while @need;
 
-    # $self is passed in rather than captured: `my $s; $s = sub { … $s … }` is a
-    # reference cycle Perl never collects (the leak fixed in 0.9.95). The chunk is
-    # left AT THE HEAD of @chunks until it has actually been dealt with, so a
-    # rate-limited attempt can retry the same one.
-    my $next = sub {
-        my ($self, $attempt) = @_;
-        $attempt ||= 1;
-
-        my $chunk = $chunks[0];
-        unless ($chunk) { $onDone->(\%meta); return; }
-
-        # BACK OFF TOGETHER. If another caller has already been rate-limited, wait
-        # out the shared deadline rather than joining the queue that caused it.
-        if ((my $wait = _lbWait()) > 0) {
-            Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $wait,
-                                          sub { $self->($self, $attempt) });
-            return;
-        }
+    # One chunk at a time (see getRecordingMetadata).
+    my $next;
+    $next = sub {
+        my $chunk = shift @chunks;
+        unless ($chunk) { undef $next; $onDone->(\%meta); return; }
 
         my $csv = join(',', @$chunk);
         (my $safe = $csv) =~ s/([^A-Za-z0-9\-_.~,])/sprintf("%%%02X",ord($1))/ge;
         my $url = BASE_URL . '/1/metadata/release_group/?inc=release_group%20tag&release_group_mbids=' . $safe;
 
-        my $http = Slim::Networking::SimpleAsyncHTTP->new(
+        _lbGet($url,
             sub {
                 my $resp = shift;
-                shift @chunks;                     # this one is dealt with
                 my $data = eval { from_json($resp->content) };
                 if ($@) { $log->error("RG metadata JSON parse error: $@"); }
                 else {
@@ -2629,33 +2613,16 @@ sub getReleaseGroupMetadata {
                         Plugins::ListenBrainzFreshReleases::DB::rgPut($mk, %{ $fresh{$mk} });
                     }
                 }
-                $self->($self, 1);
+                $next->() if $next;
             },
             sub {
                 my $resp = shift;
-
-                # A 429 IS NOT A FAILED CHUNK — it is a chunk that has not been
-                # tried yet, and treating the two alike is what made the genre fill
-                # silently lose every release after the window ran out. Retried
-                # rather than dropped; the chunk is still at the head of the queue.
-                if (_lbIsRateLimited($resp) && $attempt < LB_RETRY_MAX) {
-                    my $in = _lbNoteLimit($resp, $attempt);
-                    $log->info(sprintf('RG metadata rate-limited — backing off %.1fs (attempt %d)',
-                                       $in, $attempt)) if $log->is_info;
-                    Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $in,
-                                                  sub { $self->($self, $attempt + 1) });
-                    return;
-                }
-
-                shift @chunks;                     # give up on this one, as before
                 $log->warn("RG metadata chunk failed: " . ($resp->error // '?'));
-                $self->($self, 1);
+                $next->() if $next;
             },
-            { timeout => 15 }
         );
-        $http->get($url, 'Accept' => 'application/json', 'User-Agent' => USER_AGENT);
     };
-    $next->($next, 1);
+    $next->();
 }
 
 sub _mergeReleaseGroupMetadata {
@@ -3020,11 +2987,9 @@ sub getFollowing {
     my $url = sprintf('%s/1/user/%s/following', BASE_URL, $safe_user);
     $log->info("Fetching following: $url");
 
-    my @headers = ('Accept' => 'application/json', 'User-Agent' => USER_AGENT);
-    my $token   = $prefs->get('token') // '';
-    push @headers, ('Authorization' => "Token $token") if $token;
+    my $token = $prefs->get('token') // '';
 
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    _lbGet($url,
         sub {
             my $resp = shift;
             my $data = eval { from_json($resp->content) };
@@ -3035,9 +3000,9 @@ sub getFollowing {
             $onDone->($users);
         },
         sub { _handleError(shift, $onError) },
-        { timeout => STATS_TIMEOUT }
+        timeout => STATS_TIMEOUT,
+        headers => $token ? ['Authorization' => "Token $token"] : [],
     );
-    $http->get($url, @headers);
 }
 
 # GET /1/user/<u>/listens?count=1 → the user's LATEST listen timestamp (epoch,
@@ -3062,11 +3027,9 @@ sub getLatestListenTs {
     (my $safe_user = $user) =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X",ord($1))/ge;
     my $url = sprintf('%s/1/user/%s/listens?count=1', BASE_URL, $safe_user);
 
-    my @headers = ('Accept' => 'application/json', 'User-Agent' => USER_AGENT);
-    my $token   = $prefs->get('token') // '';
-    push @headers, ('Authorization' => "Token $token") if $token;
+    my $token = $prefs->get('token') // '';
 
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    _lbGet($url,
         sub {
             my $resp = shift;
             my $data = eval { from_json($resp->content) };
@@ -3087,9 +3050,9 @@ sub getLatestListenTs {
         # Error → 0 = "unknown", NOT cached (a transient failure shouldn't pin a
         # follower as unknown for a day; the caller treats unknown as active).
         sub { $onDone->(0) },
-        { timeout => STATS_TIMEOUT }
+        timeout => STATS_TIMEOUT,
+        headers => $token ? ['Authorization' => "Token $token"] : [],
     );
-    $http->get($url, @headers);
 }
 
 # Normalise a /following payload to an arrayref of username strings. The live API
@@ -3135,82 +3098,30 @@ sub _getUserStats {
     my $url = sprintf('%s/1/stats/user/%s/%s?range=%s&count=%d',
         BASE_URL, $safe_user, $path, $range, $count);
 
-    # ---------------------------------------------------------------------
-    # RATE LIMITING. This endpoint had NONE, and the omission emptied a whole
-    # feature.
-    #
-    # MEASURED on the live server 2026-08-22: **39 of 39 stats requests came back
-    # 429 TOO MANY REQUESTS inside a 0.88-second burst** — 13 stats/recordings and
-    # 26 stats/release-groups — leaving People You Follow completely empty
-    # ("mapped 0 recordings", "aggregate 0 album(s)"). The cause is arithmetic:
-    # `_warmTrending` started three builds within 50ms of each other, each fanning
-    # out at FOLLOWER_FANOUT (10), so THIRTY concurrent requests went out at once
-    # against ListenBrainz's measured budget of ~30 per 10 seconds.
-    #
-    # The backoff machinery to handle this has existed since 0.9.165 — it was just
-    # wired to `getReleaseGroupMetadata` and nothing else, and the constant beside
-    # FOLLOWER_FANOUT still reads "the LB stats endpoint is cheap — safe to
-    # parallelise". Cheap is not the same as exempt.
-    #
-    # A 429 IS NOT AN ANSWER. Returning [] here laundered a rate limit into "this
-    # follower has no listens", which is this repo's oldest rule (an empty result
-    # is never a fact) failing on a new path. So it is retried against the SHARED
-    # deadline, and only a genuinely exhausted budget falls through to [].
-    # ---------------------------------------------------------------------
-    my $go;
-    $go = sub {
-        my ($self, $attempt) = @_;   # passed to itself — never captured in its own
-                                     # closure (the 0.9.95 reference-cycle leak)
-        $attempt ||= 1;
-
-        # BACK OFF TOGETHER, exactly as the genre path does: if any caller has
-        # already been limited, wait out the shared deadline rather than joining
-        # the queue that caused it. With the fan-out this is what turns a burst
-        # into a queue.
-        if ((my $wait = _lbWait()) > 0) {
-            Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $wait,
-                                          sub { $self->($self, $attempt) });
-            return;
-        }
-
-        my $http = Slim::Networking::SimpleAsyncHTTP->new(
-            sub {
-                my $resp = shift;
-                my $body = $resp->content;
-                my $rows;
-                if (!defined $body || !length $body) {   # 204 No Content
-                    $rows = [];
-                } else {
-                    my $data = eval { from_json($body) };
-                    if ($@) { $log->warn("stats/$path JSON parse error for $user: $@"); $onDone->([]); return; }
-                    $rows = $parser->($data);
-                }
-                eval { $cache->set($cacheKey, $rows, STATS_TTL); 1 } or $log->warn("stats cache set failed: $@");
-                $onDone->($rows);
-            },
-            sub {
-                my $resp = shift;
-
-                if (_lbIsRateLimited($resp) && $attempt < LB_RETRY_MAX) {
-                    my $in = _lbNoteLimit($resp, $attempt);
-                    $log->info(sprintf('stats/%s rate-limited for %s — backing off %.1fs (attempt %d)',
-                                       $path, $user, $in, $attempt)) if $log->is_info;
-                    Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $in,
-                                                  sub { $self->($self, $attempt + 1) });
-                    return;
-                }
-
-                # NOT cached — the write only happens on the success path above, so
-                # a spent budget is retried on the next build rather than pinned as
-                # "this follower has nothing".
-                $log->info("stats/$path fetch failed for $user: " . ($resp->error // '?'));
-                $onDone->([]);
-            },
-            { timeout => STATS_TIMEOUT }
-        );
-        $http->get($url, 'Accept' => 'application/json', 'User-Agent' => USER_AGENT);
-    };
-    $go->($go, 1);
+    _lbGet($url,
+        sub {
+            my $resp = shift;
+            my $body = $resp->content;
+            my $rows;
+            if (!defined $body || !length $body) {   # 204 No Content
+                $rows = [];
+            } else {
+                my $data = eval { from_json($body) };
+                if ($@) { $log->warn("stats/$path JSON parse error for $user: $@"); $onDone->([]); return; }
+                $rows = $parser->($data);
+            }
+            eval { $cache->set($cacheKey, $rows, STATS_TTL); 1 } or $log->warn("stats cache set failed: $@");
+            $onDone->($rows);
+        },
+        # NOT cached: a failed request is asked again on the next build, not kept as
+        # "this follower has nothing".
+        sub {
+            my $resp = shift;
+            $log->info("stats/$path fetch failed for $user: " . ($resp->error // '?'));
+            $onDone->([]);
+        },
+        timeout => STATS_TIMEOUT,
+    );
 }
 
 # Public per-user top recordings (tracks). $onDone gets an arrayref of normalised
@@ -3222,7 +3133,7 @@ sub getUserTopRecordings {
 }
 
 # Public per-user top release groups (albums). $onDone gets: { release_group_mbid,
-# title, artist, artist_mbid, caa_id, caa_release_mbid, listen_count }.
+# title, artist, artist_mbid, credit_mbids, caa_id, caa_release_mbid, listen_count }.
 sub getUserTopReleaseGroups {
     my ($class, $user, %args) = @_;
     _getUserStats('release-groups', 'rg', \&_parseTopReleaseGroups, $user, %args);
@@ -3276,6 +3187,11 @@ sub _parseTopReleaseGroups {
             title              => $title,
             artist             => $r->{artist_name} // '',
             artist_mbid        => lc(_primaryArtistMbid($r) // ''),
+            # EVERY artist in the credit, for _findPlayable's joint-credit test alone
+            # (one MBID = one artist, even "Blank & Jones"). Not artist_mbids: that key
+            # on a release feeds the blocked-artist filter, which this must not widen.
+            credit_mbids       => [ map { lc } grep { defined && length }
+                                    @{ ref $r->{artist_mbids} eq 'ARRAY' ? $r->{artist_mbids} : [] } ],
             caa_id             => $r->{caa_id},
             caa_release_mbid   => $r->{caa_release_mbid} // '',
             listen_count       => ($r->{listen_count} // 0) + 0,
@@ -3410,7 +3326,7 @@ sub _foldEq {
 
 # ---------------------------------------------------------------------------
 # MUSICBRAINZ RATE-LIMIT BACKOFF. The other two network paths have had one for
-# a long time — ListenBrainz (`_lbWait`) and the hosted API (`_hostedNoteLimit`)
+# a long time — ListenBrainz (now `_lbGet`) and the hosted API (`_hostedNoteLimit`)
 # — and this one had NOTHING: a rate-limited response was logged at info level
 # and the pump moved straight on to the next artist, so a courtesy gap that
 # public MB had already rejected kept being applied to request after request.
@@ -3442,8 +3358,15 @@ use constant MB_BACKOFF_MAX   => 30;
 my $mbBusyUntil = 0;
 my $mbDelay     = 0;
 
+# ONE CLOCK, Time::HiRes (2026-11-24, Simon: "we need to fix the mb issue"). The
+# deadline was built from whole-second core time() while _mbPump
+# compares it against Time::HiRes::time() and hands it to setTimer, so
+# a back-off ended up to a second early (Discography ledger A2 `is NOT a finding —
+# no writer`, 2026-09-20). That entry's premise ("LBF never earns a 503") has not
+# held since MusicBrainz's global limiter began refusing ~1 request in 4 (ledger
+# A2 `A SHED OR A SHORT GLOBAL REFUSAL IS RETRIED, NOT FAILED`).
 sub _mbWait {
-    my $now = time();
+    my $now = Time::HiRes::time();
     return $mbBusyUntil > $now ? $mbBusyUntil - $now : 0;
 }
 
@@ -3458,16 +3381,123 @@ sub _mbIsRateLimited {
     return $err =~ /rate limit|exceeding the allowable|too many requests|\b503\b|\b429\b/i ? 1 : 0;
 }
 
+# ($why): what refused, for the log's words only ("rate limit" when not given).
 sub _mbNoteLimit {
+    my ($why) = @_;
     $mbDelay = $mbDelay ? $mbDelay * 2 : MB_BACKOFF_START;
     $mbDelay = MB_BACKOFF_MAX if $mbDelay > MB_BACKOFF_MAX;
-    my $until = time() + $mbDelay;
+    my $until = Time::HiRes::time() + $mbDelay;
     $mbBusyUntil = $until if $until > $mbBusyUntil;   # only ever outward
-    $log->warn("MusicBrainz rate limit — backing off ${mbDelay}s");
+    $log->warn('MusicBrainz ' . ($why // 'rate limit') . " — backing off ${mbDelay}s");
     return $mbDelay;
 }
 
 sub _mbNoteOk { $mbDelay = 0; return }
+
+# ---------------------------------------------------------------------------
+# A SHED, AND MUSICBRAINZ'S GLOBAL LIMITER ASKING FOR A SHORT WAIT, ARE RETRIED,
+# NOT BACKED OFF (2026-11-24, Simon: LBF follows Discography; its API.pm
+# `_netIsShed` / `_netIsGlobalRetry` / `_netRetryAfter`, its ledger A3 `MUSICBRAINZ
+# DOES NOT BLOCK US; ITS GLOBAL REFUSAL NOW SAYS RETRY-AFTER 1`).
+#
+# WHAT CHANGED AT MUSICBRAINZ. Since about 2026-10-31 it refuses about one request
+# in four from ANYONE, at one a second or one every three seconds alike, with
+#
+#   503   X-RateLimit-Who: global   X-RateLimit-Zone: global   Retry-After: 1
+#   (no Limit / Remaining headers; x-mb-rate-limiter: lua)
+#
+# Re-measured from the Mac 2026-11-24: 3 of 16 artist lookups at 1.5 s refused so,
+# every 200 between them showing the global `Remaining` swing 314 -> 1765 of 1900
+# within seconds: everyone's traffic, not ours. Every refusal retried after its
+# Retry-After answered (Discography, 6 of 6). Before this, _mbSend took every 503
+# for a limit of OURS: the request FAILED (a release page with no tracklist, the
+# connection check reading "HTTP 503") and _mbNoteLimit stopped every MusicBrainz
+# request 5 s, doubling to 30.
+#
+# A SHED is the other 503 that is not ours (measured 2026-09-20, memory
+# musicbrainz-rate-limit-queue): `X-RateLimit-Who: *-shed`, Retry-After 0, their
+# search cluster momentarily busy. Retried the same way, after 0.5 s.
+#
+# THE RULE (the same as Discography's): a shed, or a global refusal naming a wait
+# of 0 to MB_GLOBAL_WAIT_MAX seconds, goes back to the FRONT of the queue and is
+# sent again after that wait and never before the queue's own slot (MB_GAP after
+# the request it repeats), up to MB_SHED_RETRIES times. Nothing else changes: a
+# longer wait, no wait named, a 429, a 503 without `global`/`shed` all fail the
+# request and move the back-off curve as before. REMOVED 1.0.52 (Simon 2026-11-24,
+# "it was added from a review ... and should not have been"; the Discography
+# session removed the same): a ceiling on a shed's wait, MB_SHED_WAIT as a true
+# floor, a shed naming a date refused, the back-off holding the wait named. None
+# was ever seen to happen: every shed measured names 0, every global refusal 1.
+# Do not re-add one from a review without a case. A shed that exhausts its retries
+# fails the request but does NOT move the curve (it is their weather); a global
+# refusal that exhausts them does (four in a row is a refusal worth pausing for).
+#
+# THE HEADERS ARE THE ONLY SIGNAL IN LMS. LMS's Async::HTTP stops at the headers
+# on any status outside 2xx/3xx and never reads the body (9.1 `_http_read`:
+# `return $self->_http_error(...)` before the body), so the "currently busy" body
+# test is kept only as the redundant second signal Discography keeps, for a
+# transport that does read it.
+#
+# PASS EVERY ARGUMENT. The error callback gets ($asyncHttp, $error, $response):
+# the HTTP::Response carrying the code and the headers is the THIRD. Each sub
+# probes whichever argument can answer (eval'd, so an object that cannot answer
+# reads as "no"), which is why the contract is "pass everything", never "pass the
+# right one".
+use constant MB_SHED_RETRIES    => 3;
+use constant MB_SHED_WAIT       => 0.5;   # a shed naming Retry-After: 0 (or none) waits this
+use constant MB_GLOBAL_WAIT_MAX => 5;     # a global refusal asking for longer is a real refusal
+
+sub _mbIsShed {
+    for my $r (@_) {
+        next unless ref $r;
+        next unless (eval { $r->code } // 0) == 503;
+        return 1 if (eval { $r->header('X-RateLimit-Who') } // '') =~ /shed/i;
+        return 1 if (eval { $r->content } // '') =~ /currently busy/i;
+    }
+    return 0;
+}
+
+sub _mbIsGlobalRetry {
+    for my $r (@_) {
+        next unless ref $r;
+        next unless (eval { $r->code } // 0) == 503;
+        next unless (eval { $r->header('X-RateLimit-Who') } // '') =~ /^\s*global\s*$/i;
+        my $ra = eval { $r->header('Retry-After') };
+        return 1 if defined $ra && $ra =~ /^\s*(\d+(?:\.\d+)?)\s*$/ && $1 <= MB_GLOBAL_WAIT_MAX;
+    }
+    return 0;
+}
+
+# A refusal from MusicBrainz's GLOBAL limiter, whatever wait it names (the log's
+# word for it only; _mbIsGlobalRetry decides a retry).
+sub _mbIsGlobal {
+    for my $r (@_) {
+        next unless ref $r;
+        return 1 if (eval { $r->header('X-RateLimit-Who') } // '') =~ /^\s*global\s*$/i;
+    }
+    return 0;
+}
+
+# The Retry-After the refusal names, as sent (a number, a date, anything), or undef.
+# For the log's words only.
+sub _mbRetryAfterRaw {
+    for my $r (@_) {
+        next unless ref $r;
+        my $ra = eval { $r->header('Retry-After') };
+        return $ra if defined $ra && length $ra;
+    }
+    return undef;
+}
+
+# Retry-After in seconds when the server names one as a number, else 0.
+sub _mbRetryAfter {
+    for my $r (@_) {
+        next unless ref $r;
+        my $ra = eval { $r->header('Retry-After') };
+        return $1 + 0 if defined $ra && $ra =~ /^\s*(\d+(?:\.\d+)?)\s*$/;
+    }
+    return 0;
+}
 
 # ---------------------------------------------------------------------------
 # THE ONE MUSICBRAINZ QUEUE. Every request to public musicbrainz.org goes through
@@ -3489,7 +3519,9 @@ sub _mbNoteOk { $mbDelay = 0; return }
 #   * the next one no sooner than MB_GAP after the previous one was SENT;
 #   * nothing goes out while the shared 503 backoff (_mbWait) is in force, and the
 #     queue itself notes a 503 (_mbNoteLimit) and a success (_mbNoteOk) — callers
-#     must not, or one refusal would double the curve twice.
+#     must not, or one refusal would double the curve twice;
+#   * a shed or a short global refusal is re-sent from the front, up to
+#     MB_SHED_RETRIES times, and the caller never sees it (_mbIsGlobalRetry).
 #
 # A MIRROR IS NOT QUEUED. The decision is made on the URL, not on _mbBase, because
 # the mirror paths deliberately retry a zero-result search against the PUBLIC host
@@ -3524,7 +3556,12 @@ sub _mbGet {
     my ($url, $onOk, $onErr, %opt) = @_;
     my $job = { url => $url, ok => ($onOk || sub {}), err => ($onErr || sub {}),
                 timeout => ($opt{timeout} || 15), onSend => $opt{onSend},
-                front => ($opt{front} ? 1 : 0) };
+                front => ($opt{front} ? 1 : 0),
+                # A caller that stops waiting (the connection check). `deadline`: no RETRY
+                # that could only be sent after it; `expires`: nothing at all sent after
+                # it (Time::HiRes epochs, or undef). The second is later than the first,
+                # or a first send still inside the wait would be lost.
+                deadline => $opt{deadline}, expires => $opt{expires} };
     unless (_mbIsPublicUrl($url)) { _mbSend($job, 0); return }
     if ($job->{front}) {
         # After the front jobs already waiting, so two probes keep their own order.
@@ -3537,13 +3574,6 @@ sub _mbGet {
     }
     _mbPump();
     return;
-}
-
-# Seconds until the queue may send again (0 = now), for the connection check.
-sub _mbQueueWait {
-    my $now = Time::HiRes::time();
-    my $at  = $mbNextAt > $mbBusyUntil ? $mbNextAt : $mbBusyUntil;
-    return $at > $now ? $at - $now : 0;
 }
 
 # A LOOP, NOT RECURSION, AND RE-ENTRY IS FOLDED INTO IT. A callback that lands
@@ -3564,6 +3594,14 @@ sub _mbPump {
                 last;
             }
             my $job = shift @mbQueue;
+            # ITS CALLER HAS STOPPED WAITING (the connection check, closed): not sent, so it
+            # cannot go out ahead of the warm's own lookups after the report that asked for it.
+            # One that was sent before (a retry waiting its turn) is answered with what it got,
+            # as nothing here is left waiting; one never sent needs no answer.
+            if (defined $job->{expires} && $now > $job->{expires}) {
+                if (my $last = $job->{lastErr}) { eval { $job->{err}->(@$last); 1 } or $log->warn("MusicBrainz: an expired request could not be answered: $@") }
+                next;
+            }
             $mbInFlight = 1;
             $mbNextAt   = $now + MB_GAP;
             _mbSend($job, 1);
@@ -3582,6 +3620,7 @@ sub _mbSend {
         return if $settled++;
         return unless $public;
         Slim::Utils::Timers::killSpecific($watchdog) if $watchdog;
+        undef $watchdog;   # our copy closes a cycle with the watchdog sub (see _hostedSend)
         $mbInFlight = 0;
         _mbPump();
     };
@@ -3594,7 +3633,43 @@ sub _mbSend {
         },
         sub {
             my $already = $settled;
-            _mbNoteLimit() if $public && _mbIsRateLimited($_[0], $_[1]);
+            # A SHED OR A SHORT GLOBAL REFUSAL IS RETRIED, NOT REPORTED (see
+            # _mbIsGlobalRetry). Bounded: after MB_SHED_RETRIES it falls through and
+            # is reported like any other error. Not once the watchdog has answered
+            # the caller ($already).
+            my $raRaw  = _mbRetryAfterRaw(@_);   # for the log's words only
+            my $shed   = $public && _mbIsShed(@_);
+            my $global = $public && !$shed && _mbIsGlobalRetry(@_);
+            # A global refusal waits what it names (0 = only the queue's own slot:
+            # $mbNextAt, this request's send + MB_GAP, already holds the retry a
+            # full gap after the request it repeats); a shed what it names, else MB_SHED_WAIT.
+            my $wait = $global ? _mbRetryAfter(@_) : (_mbRetryAfter(@_) || MB_SHED_WAIT);
+            my $at   = Time::HiRes::time() + $wait;
+            $at = $mbNextAt if $mbNextAt > $at;
+            # A caller with a deadline (the connection check, 12 s): a retry that could
+            # only go out after it answers no one, so the request fails now, and nothing
+            # backs off over it - the queue is not at fault that its caller stopped waiting.
+            my $cut = defined $job->{deadline} && $at > $job->{deadline} ? 1 : 0;
+            if (!$already && !$cut && ($shed || $global) && ++$job->{tries} <= MB_SHED_RETRIES) {
+                $mbNextAt = $at if $at > $mbNextAt;
+                $job->{lastErr} = [@_];
+                # Back to the FRONT: this job already waited its turn, and its caller
+                # is stalled behind it.
+                unshift @mbQueue, $job;
+                # What it said and what the queue does.
+                $log->info('MusicBrainz ' . ($global ? 'global limit' : 'shed')
+                         . ' (Retry-After: ' . ($raRaw // 'none') . ')'
+                         . " on $job->{url} - retry $job->{tries}/" . MB_SHED_RETRIES
+                         . ($wait ? " in ${wait}s" : ' at the next slot'));
+                $release->();        # frees the slot and pumps; the job is queued
+                return;
+            }
+            # An exhausted shed is their weather: it fails the request, the curve stays.
+            # The back-off line says what refused: the global limiter is not a limit of ours.
+            if ($public && !$shed && !($cut && $global) && _mbIsRateLimited($_[0], $_[1])) {
+                _mbNoteLimit((_mbIsGlobal(@_) ? 'global limit' : 'rate limit')
+                             . (defined $raRaw ? " (Retry-After: $raRaw)" : ''));
+            }
             $release->();
             $job->{err}->(@_) unless $already;
         },
@@ -3966,119 +4041,78 @@ sub _mbGenreNames {
 
 
 
+# How long an artist's similar artists are kept.
+use constant SIMILAR_TTL => 7 * 86400;
+
 # ---------------------------------------------------------------------------
-# Similar artists (labs dataset) — GET labs/similar-artists/json?artist_mbids=<m>
-# Powers the "ListenBrainz Radio" propagator: given the last-played artist, find
-# artists similar listeners gravitate to. Returns an arrayref of
-# { artist_mbid, name, score }, score-desc. Cached SIMILAR_TTL (the dataset is
-# stable). Empty/odd response → empty list, never an error.
+# LB Radio: ListenBrainz builds a radio from one or more artists. It picks the similar
+# artists and the tracks itself, in one request, and picks afresh every time, so the
+# answer is never kept. It needs the user's token.
 # ---------------------------------------------------------------------------
-use constant SIMILAR_TTL    => 7 * 86400;
-use constant SIMILAR_ALGO   => 'session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30';
+use constant LB_RADIO_MODE    => 'medium';
+use constant LB_RADIO_TIMEOUT => 30;
 
-sub getSimilarArtists {
-    my ($class, $artistMbid, $onDone, $onError) = @_;
-    $onDone  ||= sub {};
-    $onError ||= sub { $onDone->([]) };
-
-    unless ($artistMbid) { $onDone->([]); return; }
-
-    my $cacheKey = 'lbf:similar:artist:' . lc $artistMbid;
-    if (my $cached = $cache->get($cacheKey)) {
-        $log->info("Similar-artists cache hit: $artistMbid");
-        $onDone->($cached);
-        return;
-    }
-
-    (my $safe = $artistMbid) =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X",ord($1))/ge;
-    my $url = LABS_URL . '/similar-artists/json?artist_mbids=' . $safe
-        . '&algorithm=' . SIMILAR_ALGO;
-
-    $log->info("Fetching similar artists: $url");
-
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
-        sub {
-            my $resp = shift;
-            my $data = eval { from_json($resp->content) };
-            if ($@) {
-                $log->error("Similar-artists JSON parse error: $@");
-                $onError->("JSON error: $@");
-                return;
-            }
-            # Response is a top-level array (or { data => [...] } on some deploys).
-            my $rows = (ref $data eq 'ARRAY') ? $data
-                     : (ref $data eq 'HASH' && ref $data->{data} eq 'ARRAY') ? $data->{data} : [];
-            my @out;
-            for my $r (@$rows) {
-                next unless ref $r eq 'HASH' && $r->{artist_mbid};
-                push @out, {
-                    artist_mbid => lc $r->{artist_mbid},
-                    name        => $r->{name} // $r->{artist_name} // '',
-                    score       => $r->{score} // 0,
-                };
-            }
-            eval { $cache->set($cacheKey, \@out, SIMILAR_TTL); 1 }
-                or $log->warn("similar-artists cache set failed: $@");
-            $log->info("Similar artists for $artistMbid: " . scalar(@out));
-            $onDone->(\@out);
-        },
-        sub { _handleError(shift, $onError) },
-        { timeout => 15 }
-    );
-
-    $http->get($url, 'Accept' => 'application/json', 'User-Agent' => USER_AGENT);
+# The address that asks LB Radio for these artists.
+sub lbRadioUrl {
+    my ($class, $artistMbids) = @_;
+    my $prompt = join(' ', map { "artist:($_)" } @$artistMbids);
+    $prompt =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X", ord($1))/ge;
+    return BASE_URL . '/1/explore/lb-radio?mode=' . LB_RADIO_MODE . '&prompt=' . $prompt;
 }
 
-# ---------------------------------------------------------------------------
-# Top recordings for an artist — GET /1/popularity/top-recordings-for-artist/<m>
-# Turns a (similar) artist into concrete, resolvable tracks. Returns an arrayref
-# of { recording_mbid, title, artist }, most-popular first. Cached SIMILAR_TTL.
-# ---------------------------------------------------------------------------
-sub getTopRecordingsForArtist {
-    my ($class, $artistMbid, $onDone, $onError) = @_;
-    $onDone  ||= sub {};
-    $onError ||= sub { $onDone->([]) };
+# Ask LB Radio for tracks. $onDone gets an arrayref of
+# { recording_mbid, title, artist, artist_mbids }, empty when it has none for these artists.
+sub getLbRadio {
+    my ($class, $artistMbids, $onDone, $onError) = @_;
+    my $token = $prefs->get('token') // '';
 
-    unless ($artistMbid) { $onDone->([]); return; }
-
-    my $cacheKey = 'lbf:toprec:artist:' . lc $artistMbid;
-    if (my $cached = $cache->get($cacheKey)) {
-        $onDone->($cached);
-        return;
-    }
-
-    (my $safe = $artistMbid) =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X",ord($1))/ge;
-    my $url = BASE_URL . '/1/popularity/top-recordings-for-artist/' . $safe;
-
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    _lbGet($class->lbRadioUrl($artistMbids),
         sub {
             my $resp = shift;
             my $data = eval { from_json($resp->content) };
             if ($@) {
-                $log->error("Top-recordings JSON parse error: $@");
+                $log->error("LB Radio JSON parse error: $@");
                 $onError->("JSON error: $@");
                 return;
             }
-            my $rows = (ref $data eq 'ARRAY') ? $data
-                     : (ref $data eq 'HASH' && ref $data->{data} eq 'ARRAY') ? $data->{data} : [];
-            my @out;
-            for my $r (@$rows) {
-                next unless ref $r eq 'HASH' && $r->{recording_mbid};
-                push @out, {
-                    recording_mbid => lc $r->{recording_mbid},
-                    title          => $r->{recording_name} // '',
-                    artist         => $r->{artist_name}    // '',
-                };
-            }
-            eval { $cache->set($cacheKey, \@out, SIMILAR_TTL); 1 }
-                or $log->warn("top-recordings cache set failed: $@");
-            $onDone->(\@out);
+            my $tracks = _parseLbRadio($data);
+            $log->info('LB Radio: ' . scalar(@$tracks) . ' track(s)');
+            $onDone->($tracks);
         },
-        sub { _handleError(shift, $onError) },
-        { timeout => 15 }
+        sub {
+            my ($http, $error, $response) = @_;
+            # A 400 is its answer for artists it has no tracks for.
+            if (ref $response && ($response->code // 0) == 400) {
+                $log->info('LB Radio: no tracks for these artists');
+                $onDone->([]);
+                return;
+            }
+            _handleError($http, $onError);
+        },
+        timeout => LB_RADIO_TIMEOUT,
+        headers => $token ? ['Authorization' => "Token $token"] : [],
     );
+}
 
-    $http->get($url, 'Accept' => 'application/json', 'User-Agent' => USER_AGENT);
+# LB Radio's answer is a playlist, plus the artist ids of each track.
+sub _parseLbRadio {
+    my ($data) = @_;
+    my $list = eval { $data->{payload}{jspf}{playlist}{track} };
+    return [] unless ref $list eq 'ARRAY';
+
+    my @out;
+    for my $t (@$list) {
+        my ($row) = @{ _parsePlaylistTracks({ playlist => { track => [$t] } }) };
+        next unless $row && $row->{recording_mbid};
+        my $ids = eval { $t->{extension}{'https://musicbrainz.org/doc/jspf#track'}{artist_identifiers} };
+        push @out, {
+            recording_mbid => $row->{recording_mbid},
+            title          => $row->{title},
+            artist         => $row->{artist},
+            artist_mbids   => [ map { /([0-9a-f-]{36})/i ? lc $1 : () } ref $ids eq 'ARRAY' ? @$ids : () ],
+        };
+    }
+    return \@out;
 }
 
 # ---------------------------------------------------------------------------
@@ -4087,10 +4121,11 @@ sub getTopRecordingsForArtist {
 sub validateToken {
     my ($class, $token, $onDone, $onError) = @_;
 
-    (my $safe = $token) =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X",ord($1))/ge;
-    my $url = BASE_URL . '/1/validate-token?token=' . $safe;
+    # The token rides in the Authorization header, never the URL: LMS core logs a
+    # failed request's URI, so a query-string token would land in server.log.
+    my $url = BASE_URL . '/1/validate-token';
 
-    my $http = Slim::Networking::SimpleAsyncHTTP->new(
+    _lbGet($url,
         sub {
             my $resp = shift;
             my $data = eval { from_json($resp->content) };
@@ -4098,10 +4133,10 @@ sub validateToken {
             $onDone->($data);
         },
         sub { _handleError(shift, $onError) },
-        { timeout => 10 }
+        timeout => 10,
+        headers => ['Authorization' => "Token $token"],
+        front   => 1,
     );
-
-    $http->get($url, 'Accept' => 'application/json');
 }
 
 # ---------------------------------------------------------------------------
@@ -4235,7 +4270,7 @@ sub peekTracklist {
 # detail page renders either source unchanged. $onError only comes from the
 # MusicBrainz leg; a ListenBrainz failure falls through to it.
 sub getTracklist {
-    my ($class, $rg, $mbid, $onDone, $onError) = @_;
+    my ($class, $rg, $mbid, $onDone, $onError, %opt) = @_;
     $onDone  ||= sub {};
     $onError ||= sub {};
     $rg   = defined $rg   ? lc $rg : '';
@@ -4255,67 +4290,55 @@ sub getTracklist {
         my ($parsed) = @_;                 # undef = the request failed
         return $onDone->($parsed) if _hasTracks($parsed);
         $viaMb->();
-    });
+    }, $opt{front});
 }
 
 # One ListenBrainz request per release group, coalesced (a detail open and the
-# prewarm asking for the same album share it), on the shared ListenBrainz 429
-# backoff every other LB call uses. $cb gets the parsed answer, or undef.
+# prewarm asking for the same album share it). $cb gets the parsed answer, or undef.
+# $front: a page is waiting for it.
 sub _fetchLbTracklist {
-    my ($rg, $cb) = @_;
+    my ($rg, $cb, $front) = @_;
+
+    (my $safe = $rg) =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X",ord($1))/ge;
+    my $url = BASE_URL . '/1/metadata/release_group/?inc=recording&release_group_mbids=' . $safe;
 
     require Plugins::ListenBrainzFreshReleases::SingleFlight;
     $lbTrackFlights ||= Plugins::ListenBrainzFreshReleases::SingleFlight->new(
         name => 'lb-tracklist', max => 120, log => $log);
     my $live = 1;
-    return unless $lbTrackFlights->join($rg,
+    unless ($lbTrackFlights->join($rg,
         onDone  => sub { $live = 0; $cb->($_[0]) },
-        onError => sub { $live = 0; $cb->(undef) });
+        onError => sub { $live = 0; $cb->(undef) })) {
+        # Already asked for: a page must not wait behind the background work.
+        _lbPromote($url) if $front;
+        return;
+    }
 
-    (my $safe = $rg) =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X",ord($1))/ge;
-    my $url = BASE_URL . '/1/metadata/release_group/?inc=recording&release_group_mbids=' . $safe;
-
-    my $attempt = 1;
-    my $go = sub {
-        my ($self) = @_;
-        return unless $live;
-        if ((my $wait = _lbWait()) > 0) {
-            Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $wait, sub { $self->($self) });
-            return;
-        }
-        $log->info("Fetching ListenBrainz tracklist: $url");
-        my $http = Slim::Networking::SimpleAsyncHTTP->new(
-            sub {
-                return unless $live;
-                my $data = eval { from_json($_[0]->content) };
-                if ($@ || ref $data ne 'HASH') {
-                    $lbTrackFlights->reject($rg, 'unparseable');
-                    return;
-                }
-                # {} for a group ListenBrainz does not know — an answer: "none".
-                my $parsed = _parseLbTracklist($data->{$rg});
-                eval { $cache->set(_lbTracksKey($rg), $parsed,
-                                   _hasTracks($parsed) ? MB_FOUND_TTL : MB_EMPTY_TTL); 1 }
-                    or $log->warn("ListenBrainz tracklist cache set failed: $@");
-                $lbTrackFlights->resolve($rg, $parsed);
-            },
-            sub {
-                return unless $live;
-                my $resp = shift;
-                if (_lbIsRateLimited($resp) && $attempt < LB_RETRY_MAX) {
-                    my $in = _lbNoteLimit($resp, $attempt++);
-                    Slim::Utils::Timers::setTimer(undef, Time::HiRes::time() + $in, sub { $self->($self) });
-                    return;
-                }
-                $log->info("ListenBrainz tracklist failed for $rg: "
-                    . (ref $resp && $resp->can('error') ? ($resp->error // '?') : '?'));
-                $lbTrackFlights->reject($rg, 'request failed');
-            },
-            { timeout => 15 }
-        );
-        $http->get($url, 'Accept' => 'application/json', 'User-Agent' => USER_AGENT);
-    };
-    $go->($go);
+    $log->info("Fetching ListenBrainz tracklist: $url");
+    _lbGet($url,
+        sub {
+            return unless $live;
+            my $data = eval { from_json($_[0]->content) };
+            if ($@ || ref $data ne 'HASH') {
+                $lbTrackFlights->reject($rg, 'unparseable');
+                return;
+            }
+            # {} for a group ListenBrainz does not know — an answer: "none".
+            my $parsed = _parseLbTracklist($data->{$rg});
+            eval { $cache->set(_lbTracksKey($rg), $parsed,
+                               _hasTracks($parsed) ? MB_FOUND_TTL : MB_EMPTY_TTL); 1 }
+                or $log->warn("ListenBrainz tracklist cache set failed: $@");
+            $lbTrackFlights->resolve($rg, $parsed);
+        },
+        sub {
+            return unless $live;
+            my $resp = shift;
+            $log->info("ListenBrainz tracklist failed for $rg: "
+                . (ref $resp && $resp->can('error') ? ($resp->error // '?') : '?'));
+            $lbTrackFlights->reject($rg, 'request failed');
+        },
+        front => $front,
+    );
 }
 
 # ListenBrainz `recording` block -> the _parseReleaseDetails shape. Only two names
@@ -4872,7 +4895,7 @@ sub _parseLastfmTags {
 
 # ---------------------------------------------------------------------------
 # Similar artists from the hosted LMS-community API (/artist/<name>/relatedArtists).
-# Sits between ListenBrainz's similar-artists dataset and the Last.fm fallback in
+# Sits between LB Radio and the Last.fm fallback in
 # the DSTM radio ladder.
 #
 # THIS IS THE BIGGEST WIN of the hosted-API work, for two reasons:
@@ -4933,10 +4956,10 @@ sub getSimilarArtistsHosted {
 
 # ---------------------------------------------------------------------------
 # Similar artists from Last.fm (artist.getsimilar) — the FALLBACK for the radio
-# propagator when ListenBrainz's similar-artists dataset has nothing for the seed.
+# propagator when LB Radio and the community API have nobody similar for the seed.
 # Needs the built-in key in use (graceful empty list otherwise). Returns an arrayref of
 # { name, artist_mbid (may be ''), score }, match-desc. Last.fm gives artist NAMES
-# (its mbids are spotty), so the caller resolves names to MBIDs before fanning out.
+# (its mbids are spotty), so the caller resolves names to MBIDs before asking LB Radio.
 # Cached lbf:lfmsimilar:* (found = SIMILAR_TTL, empty = LFM_EMPTY_TTL).
 # ---------------------------------------------------------------------------
 use constant LFM_SIMILAR_LIMIT => 30;
@@ -5169,11 +5192,9 @@ sub _handleError {
 # fails to compile under strict subs.
 # ---------------------------------------------------------------------------
 sub baseUrl     { BASE_URL }
-sub labsUrl     { LABS_URL }
 sub caaBaseUrl  { CAA_BASE_URL }
 sub lastfmUrl   { LASTFM_BASE_URL }
 sub muspyUrl    { MUSPY_BASE_URL }
-sub similarAlgo { SIMILAR_ALGO }
 sub mbProbeMbid { MB_PROBE_MBID }
 sub mbProbeName { MB_PROBE_NAME }
 sub mbBase      { _mbBase() }
@@ -5189,7 +5210,12 @@ sub hostedHeaders {
 # The one MusicBrainz queue, for the connection check: its probes must be paced
 # with everything else the plugin is sending, not beside it.
 sub mbGet       { shift; _mbGet(@_) }
-sub mbQueueWait { _mbQueueWait() }
+# The one ListenBrainz queue, for the same reason.
+sub lbGet       { shift; _lbGet(@_) }
+# Seconds of BACK-OFF only (MusicBrainz refused us and the curve is holding), for the
+# connection check: the queue's own wait also counts the gap and a retry's own short
+# wait, which are not a refusal.
+sub mbBackoffWait { _mbWait() }
 
 # What a caller's error handler receives when the queue's watchdog gives up on a
 # request whose transport never called back. Shaped like a SimpleAsyncHTTP
@@ -5200,5 +5226,12 @@ sub code    { 0 }
 sub error   { 'timed out' }
 sub content { '' }
 sub headers { undef }
+
+# What a caller's error handler receives when ListenBrainz keeps answering with its
+# browser-check page.
+package Plugins::ListenBrainzFreshReleases::API::CheckPage;
+our @ISA = ('Plugins::ListenBrainzFreshReleases::API::LostResponse');
+sub code  { 200 }
+sub error { 'ListenBrainz is busy (browser check)' }
 
 1;
