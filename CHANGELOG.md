@@ -3,6 +3,16 @@
 All notable changes to **ListenBrainz Fresh Releases** are listed here.
 Versions follow `MAJOR.MINOR.PATCH`.
 
+## 1.0.58 — 2027-01-01
+
+Your ListenBrainz token, if you've entered one, now goes with every ListenBrainz request, and the token check copes with ListenBrainz's browser-check page.
+
+### Improvements
+- **Your token is used for every ListenBrainz request.** It used to go with only some of them; All Releases, playlist tracks, tracklists, genres and Trending now send it too. The token is still optional: without one, everything works as before.
+
+### Fixes
+- **Check token and Connection Check try again when ListenBrainz is busy.** If ListenBrainz answers with its "Verifying your browser" page, they now ask again like the rest of the plugin does, instead of reporting busy straight away. If it still can't answer, the report says why.
+
 ## 1.0.57 — 2026-12-29
 
 ListenBrainz Radio now plays ListenBrainz's own radio, the plugin copes with ListenBrainz's new limits, and the settings page can be saved in every web skin.

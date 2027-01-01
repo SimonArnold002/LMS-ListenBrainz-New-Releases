@@ -1011,7 +1011,6 @@ sub getFreshReleasesForUser {
     my $force = $args{force} ? 1 : 0;
 
     my $username = $prefs->get('username') // '';
-    my $token    = $prefs->get('token')    // '';
 
     unless ($username) {
         $args{onError}->("No ListenBrainz username configured");
@@ -1043,18 +1042,15 @@ sub getFreshReleasesForUser {
     my $url = sprintf('%s/1/user/%s/fresh_releases?sort=%s&past=%s&future=%s&days=%d',
         BASE_URL, $safe_user, $sort, $past, $future, $days);
 
-    # Token is optional here — sent only when set, like getFollowing/getUserStats.
-    my @headers = $token ? ('Authorization' => "Token $token") : ();
-
     my ($stored, $stale) = _feedFromStore($feed, $from, $to, 1);
     if ($stored && !$force) {
         $args{onDone}->(_memoSet($memoKey, $stored, $feed));
-        _fetchReleaseFeed(feed => $feed, url => $url, headers => \@headers, memoKey => $memoKey,
+        _fetchReleaseFeed(feed => $feed, url => $url, memoKey => $memoKey,
                           from => $from, to => $to, label => 'for-you') if $stale;
         return;
     }
 
-    _fetchReleaseFeed(feed => $feed, url => $url, headers => \@headers, memoKey => $memoKey,
+    _fetchReleaseFeed(feed => $feed, url => $url, memoKey => $memoKey,
                       from => $from, to => $to, label => 'for-you', front => !$force,
                       onDone => $args{onDone}, onError => $args{onError});
 }
@@ -1228,13 +1224,13 @@ sub _fetchReleaseFeed {
     my $bg = !$p{onDone};
 
     # THE KEY MUST DESCRIBE THE REQUEST THAT WILL ACTUALLY BE SENT, not just the
-    # feed — the memo key covers the sort and the week window, and the HEADERS cover
-    # the rest. Without them a caller holding a ListenBrainz token could be parked
+    # feed — the memo key covers the sort and the week window, and the TOKEN covers
+    # the rest. Without it a caller holding a ListenBrainz token could be parked
     # behind an anonymous fetch and have their token silently never sent; harmless
     # for fresh_releases (the payloads are byte-identical either way, which is what
     # t_tokenfree exists to pin) but it would make the request LBF issues depend on
     # which browse walk happened to arrive first. Only identical requests share.
-    my $ikey = ($p{memoKey} // $feed) . "\0" . join("\0", map { defined $_ ? $_ : '' } @{ $p{headers} || [] });
+    my $ikey = ($p{memoKey} // $feed) . "\0" . ($prefs->get('token') // '');
 
     # TWO GUARDS, AND THEY MUST BE ABLE TO SEE EACH OTHER. They did not until 0.9.192:
     # %REVALIDATING was set only when $bg and %INFLIGHT only when not, so the two roles
@@ -1417,7 +1413,6 @@ sub _fetchReleaseFeed {
         },
         sub { $failed->(shift) },
         timeout => FEED_TIMEOUT,
-        headers => $p{headers},
         front   => $p{front},
         onSend  => $armWatchdog,
     );
@@ -1760,7 +1755,6 @@ sub getCreatedForPlaylists {
     my ($class, %args) = @_;
 
     my $username = $prefs->get('username') // '';
-    my $token    = $prefs->get('token')    // '';
 
     unless ($username) {
         $args{onError}->("No ListenBrainz username configured");
@@ -1809,7 +1803,6 @@ sub getCreatedForPlaylists {
         },
         sub { _feedError(shift, $fbKey, $args{onDone}, $args{onError}) },
         timeout => FEED_TIMEOUT,
-        headers => $token ? ['Authorization' => "Token $token"] : [],
         front   => !$args{force},
     );
 }
@@ -1979,7 +1972,6 @@ sub getFollowFeed {
         },
         sub { _feedError(shift, $fbKey, $args{onDone}, $args{onError}) },
         timeout => FEED_TIMEOUT,
-        headers => ['Authorization' => "Token $token"],
         front   => !$args{force},
     );
 }
@@ -2061,7 +2053,6 @@ sub getRecommendations {
     my ($class, %args) = @_;
 
     my $username = $prefs->get('username') // '';
-    my $token    = $prefs->get('token')    // '';
     my $count    = $args{count}   || 100;
     my $onDone   = $args{onDone}  || sub {};
     my $onError  = $args{onError} || sub { $onDone->([]) };
@@ -2103,7 +2094,6 @@ sub getRecommendations {
             $onDone->(\@ids);
         },
         sub { _handleError(shift, $onError) },
-        headers => $token ? ['Authorization' => "Token $token"] : [],
     );
 }
 
@@ -2357,6 +2347,7 @@ sub _mergeRecordingMetadata {
 #
 # ListenBrainz allows an application one call per second and asks for a named
 # User-Agent, so the queue sends one request per LB_GAP and always sends our name.
+# It also sends the user's token when one is set: no caller adds it.
 #
 # When it is busy, ListenBrainz answers some requests with a web page that checks
 # the browser instead of the data. The page usually clears within seconds, so the
@@ -2378,12 +2369,13 @@ our $lbTimer;
 # Ask ListenBrainz for $url. $onOk and $onErr get what SimpleAsyncHTTP hands its
 # callbacks. One of them is always called, except for a request that expired unsent.
 # %opt:
-#   headers  extra headers (the token); Accept and our name are always sent
+#   token    send this token, not the saved one (the settings page's token check)
 #   timeout  seconds to wait for the answer (15)
 #   front    a page is waiting for this one request: send it before background work
 #   onSend   called each time the request is sent
-#   once     send it once, no retries (the connection check)
-#   expires  do not send after this moment
+#   onRetry  called with the reason each time it is to be asked again
+#   deadline no retry after this moment (the connection check)
+#   expires  do not send at all after this moment
 sub _lbGet {
     my ($url, $onOk, $onErr, %opt) = @_;
     _lbEnqueue({ %opt, url => $url, ok => ($onOk || sub {}), err => ($onErr || sub {}),
@@ -2452,20 +2444,26 @@ sub _lbSend {
         undef $watchdog;   # the timer's sub holds this one: let go, or neither is freed
         return 1;
     };
+    # Ask again in $secs seconds. False when that is past the caller's deadline.
     my $retry = sub {
         my ($secs, $why) = @_;
+        my $at = Time::HiRes::time() + $secs;
+        $at = $lbNextAt if $lbNextAt > $at;
+        return 0 if defined $job->{deadline} && $at > $job->{deadline};
         $log->info("ListenBrainz: $why, asking again in ${secs}s: $job->{url}");
+        $job->{onRetry}->($why) if $job->{onRetry};
         _lbPause($secs);
         _lbEnqueue($job, 1);
         _lbPump();
+        return 1;
     };
 
     my $http = Slim::Networking::SimpleAsyncHTTP->new(
         sub {
             return unless $first->();
             unless (_lbIsCheckPage($_[0])) { $job->{ok}->(@_); return }
-            my $wait = $job->{once} ? undef : (LB_CHECK_WAITS)[ $job->{checks}++ ];
-            if ($wait) { $retry->($wait, 'browser-check page'); return }
+            my $wait = (LB_CHECK_WAITS)[ $job->{checks}++ ];
+            return if $wait && $retry->($wait, 'answered with its browser check');
             $log->warn("ListenBrainz: still a browser-check page, giving up: $job->{url}");
             $job->{err}->(Plugins::ListenBrainzFreshReleases::API::CheckPage->new, 'browser check');
         },
@@ -2473,11 +2471,9 @@ sub _lbSend {
             return unless $first->();
             # The status and headers of a refusal are on the third argument.
             my ($http, $error, $response) = @_;
-            if (!$job->{once} && _lbIsRateLimited($http, $error, $response)
-                && ++$job->{limits} < LB_LIMIT_TRIES) {
-                $retry->(_lbResetIn($response), 'too many requests');
-                return;
-            }
+            return if _lbIsRateLimited($http, $error, $response)
+                && ++$job->{limits} < LB_LIMIT_TRIES
+                && $retry->(_lbResetIn($response), 'too many requests');
             $job->{err}->(@_);
         },
         { timeout => $timeout }
@@ -2489,8 +2485,10 @@ sub _lbSend {
             $job->{err}->(Plugins::ListenBrainzFreshReleases::API::LostResponse->new, 'timed out');
         });
     $job->{onSend}->() if $job->{onSend};
+    # The user's token goes on every request; with none set, no token header at all.
+    my $token = $job->{token} // $prefs->get('token') // '';
     $http->get($job->{url}, 'Accept' => 'application/json', 'User-Agent' => USER_AGENT,
-               @{ $job->{headers} || [] });
+               length $token ? ('Authorization' => "Token $token") : ());
     return;
 }
 
@@ -2987,8 +2985,6 @@ sub getFollowing {
     my $url = sprintf('%s/1/user/%s/following', BASE_URL, $safe_user);
     $log->info("Fetching following: $url");
 
-    my $token = $prefs->get('token') // '';
-
     _lbGet($url,
         sub {
             my $resp = shift;
@@ -3001,7 +2997,6 @@ sub getFollowing {
         },
         sub { _handleError(shift, $onError) },
         timeout => STATS_TIMEOUT,
-        headers => $token ? ['Authorization' => "Token $token"] : [],
     );
 }
 
@@ -3027,8 +3022,6 @@ sub getLatestListenTs {
     (my $safe_user = $user) =~ s/([^A-Za-z0-9\-_.~])/sprintf("%%%02X",ord($1))/ge;
     my $url = sprintf('%s/1/user/%s/listens?count=1', BASE_URL, $safe_user);
 
-    my $token = $prefs->get('token') // '';
-
     _lbGet($url,
         sub {
             my $resp = shift;
@@ -3051,7 +3044,6 @@ sub getLatestListenTs {
         # follower as unknown for a day; the caller treats unknown as active).
         sub { $onDone->(0) },
         timeout => STATS_TIMEOUT,
-        headers => $token ? ['Authorization' => "Token $token"] : [],
     );
 }
 
@@ -4064,7 +4056,6 @@ sub lbRadioUrl {
 # { recording_mbid, title, artist, artist_mbids }, empty when it has none for these artists.
 sub getLbRadio {
     my ($class, $artistMbids, $onDone, $onError) = @_;
-    my $token = $prefs->get('token') // '';
 
     _lbGet($class->lbRadioUrl($artistMbids),
         sub {
@@ -4090,7 +4081,6 @@ sub getLbRadio {
             _handleError($http, $onError);
         },
         timeout => LB_RADIO_TIMEOUT,
-        headers => $token ? ['Authorization' => "Token $token"] : [],
     );
 }
 
@@ -4134,7 +4124,7 @@ sub validateToken {
         },
         sub { _handleError(shift, $onError) },
         timeout => 10,
-        headers => ['Authorization' => "Token $token"],
+        token   => $token,
         front   => 1,
     );
 }

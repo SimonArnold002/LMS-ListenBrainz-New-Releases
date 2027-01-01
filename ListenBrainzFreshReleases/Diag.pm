@@ -232,14 +232,19 @@ sub run {
                 # $started is set when the queue actually sends, so the row reports
                 # its round trip rather than its wait in the queue.
                 # `deadline`: a retry that could only be answered after the report closes
-                # answers no one; the row then reads HTTP 503, not 'timed out' (1.0.53).
+                # answers no one; the row then says what came back (HTTP 503, or the browser
+                # check), not 'timed out' (1.0.53).
                 # `expires`: a probe still queued then is never sent (1.0.55); the row
                 # reads "not probed", and the warm's own lookups go out first.
-                # `once`: a ListenBrainz probe is sent once and reports what came back.
                 API_PKG->$queue($t->{url}, $okcb, $errcb, timeout => PROBE_TIMEOUT, front => 1,
                                 deadline => $closesAt - RETRY_MARGIN, expires => $closesAt,
-                                once => 1, headers => [ %{ $t->{headers} || {} } ],
-                                onSend => sub { $started = Time::HiRes::time(); $sent[$i] = 1 });
+                                onSend => sub { $started = Time::HiRes::time(); $sent[$i] = 1 },
+                                # ListenBrainz answered but is asked again: the row says so
+                                # if the report closes before a better answer.
+                                onRetry => sub {
+                                    my ($why) = @_;
+                                    $rows[$i] = _row($t, 'warn', 0, undef, "busy - $why") unless $done;
+                                });
                 return;
             }
             $started = Time::HiRes::time();
@@ -299,10 +304,9 @@ sub _targets {
         push @t, {
             key  => 'listenbrainz',
             name => 'ListenBrainz',
-            # The token is a header, not a URL parameter: LMS core logs a failed
-            # request's URI, and the URL is also shown in the report.
+            # The queue sends the token as a header. Never a URL parameter: LMS core
+            # logs a failed request's URI, and the URL is also shown in the report.
             url  => API_PKG->baseUrl . '/1/validate-token',
-            headers => { Authorization => "Token $token" },
             queue   => 'lbGet',
             check   => sub {
                 my ($content) = @_;
@@ -333,7 +337,6 @@ sub _targets {
             key     => 'lb_radio',
             name    => 'LB Radio',
             url     => $radioUrl,
-            headers => { Authorization => "Token $token" },
             queue   => 'lbGet',
             check   => sub {
                 my ($content) = @_;

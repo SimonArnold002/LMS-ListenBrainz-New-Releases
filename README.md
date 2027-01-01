@@ -30,7 +30,7 @@ Tested on LMS 9.x with the **Material Skin**; also works in the **Default** and 
 
 - **LMS / Lyrion Music Server 9.0.0+** (tested with Material Skin).
 - A **ListenBrainz account** for anything personalised (For You, Playlists, People You Follow, Don't Stop The Music) — just the **username**. The global *All Releases* feed needs nothing at all. The For You feed only reflects artists you've actually submitted listens for.
-- An **API token is optional** and adds two things: the **Recommended** list under People You Follow, and the **ListenBrainz Radio** mixer in Don't Stop The Music. Your token is on your [ListenBrainz settings page](https://listenbrainz.org/settings/).
+- An **API token is optional** and adds two things: the **Recommended** list under People You Follow, and the **ListenBrainz Radio** mixer in Don't Stop The Music. Once entered, it's sent with every ListenBrainz request. Your token is on your [ListenBrainz settings page](https://listenbrainz.org/settings/).
 - **Optional add-ons** the plugin uses when present:
   - **Qobuz**, **Tidal**, **Bandcamp**, **Deezer** and/or **Spotty** (Spotify) LMS plugins (installed + signed in) → streaming playback.
   - **Music & Artist Information (MAI)** plugin → artist biographies *and* photos.
